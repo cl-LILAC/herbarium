@@ -300,7 +300,7 @@
                  (%herr 413 :blob-too-large "Blob size ~D exceeds limit ~D"
                         len (server-max-blob-bytes server)))
                (%maybe-send-100-continue stream headers)
-               (let* ((tmp-dir (%make-temp-dir "herbarium-upload"))
+               (let* ((tmp-dir (%make-temp-dir "herbarium-upload" (store-staging-dir store)))
                       (tmp-file (format nil "~A/~A.part" tmp-dir sha)))
                  (unwind-protect
                       (progn

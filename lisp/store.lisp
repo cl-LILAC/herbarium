@@ -22,6 +22,10 @@
 (defgeneric store-gc-blobs (store &key keep-per-channel grace-seconds dry-run))
 (defgeneric store-list-channels (store))
 (defgeneric store-stats (store))
+(defgeneric store-staging-dir (store))
+
+(defmethod store-staging-dir ((store herbarium-store))
+  "/tmp")
 
 (defclass fs-herbarium-store (herbarium-store)
   ((root-dir         :initarg :root-dir         :reader store-root-dir)
@@ -46,6 +50,9 @@
 
 (defun %store-blobs-dir (store)
   (format nil "~A/blobs" (store-root-dir store)))
+
+(defmethod store-staging-dir ((store fs-herbarium-store))
+  (%ensure-dir (format nil "~A/.tmp" (store-root-dir store)) #o700))
 
 (defmethod store-blob-path ((store fs-herbarium-store) sha256)
   (unless (valid-sha256-p sha256)
@@ -83,7 +90,7 @@
          (key-path (store-signing-key-path store))
          (signed-p nil))
     (if key-path
-        (let* ((tmp-dir (%make-temp-dir "herbarium-commit"))
+        (let* ((tmp-dir (%make-temp-dir "herbarium-commit" (store-staging-dir store)))
                (tmp-idx (format nil "~A/index.sexp" tmp-dir))
                (tmp-sig (format nil "~A/index.sexp.sig" tmp-dir)))
           (unwind-protect

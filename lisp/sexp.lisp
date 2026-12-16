@@ -9,7 +9,7 @@
 ;;;   - Ephemeral scratch package deleted on exit (zero symbol-table leaks)
 ;;; ---------------------------------------------------------------------------
 
-(defparameter *herbarium-version* "0.2.0")
+(defparameter *herbarium-version* "0.2.1")
 
 (defparameter *signature-namespace* "lilac-generation-registry"
   "OpenSSH `ssh-keygen -Y` signature namespace shared with LILAC OS clients.")
@@ -126,8 +126,8 @@
       (sb-posix:chmod clean mode))
     clean))
 
-(defun %make-temp-dir (prefix)
-  (let ((dir (format nil "/tmp/~A-~A" prefix (%next-nonce))))
+(defun %make-temp-dir (prefix &optional (parent "/tmp"))
+  (let ((dir (format nil "~A/~A-~A" (string-right-trim "/" parent) prefix (%next-nonce))))
     (%ensure-dir dir #o700)
     dir))
 
