@@ -1,0 +1,304 @@
+;;;; Herbarium v1 test suite:
+;;;;   - Pure-CL FIPS 180-4 SHA-256 NIST test vectors + constant-time string=
+;;;;   - Pure-data *read-eval* NIL S-exp reader security
+;;;;   - Pluggable auth roles, public-read toggle, and channel glob ACLs
+;;;;   - Live TCP loopback HTTP/1.1 server end-to-end (health, 401/403, PUT blob,
+;;;;     SHA-256 verification, POST publish, real Ed25519 signature verification,
+;;;;     GET/HEAD blob streaming + ETag, POST promote, POST gc)
+
+(require :asdf)
+(asdf:load-asd (merge-pathnames "../herbarium.asd" *load-truename*))
+(asdf:load-system "herbarium")
+
+(defpackage #:herbarium-tests
+  (:use #:cl #:herbarium))
+
+(in-package #:herbarium-tests)
+
+(defvar *pass* 0)
+(defvar *fail* 0)
+
+(defun check (label cond)
+  (if cond
+      (progn (incf *pass*) (format t "  [PASS] ~A~%" label))
+      (progn (incf *fail*) (format t "  [FAIL] ~A~%" label))))
+
+(defmacro signals-herbarium (expected-code form)
+  `(handler-case (progn ,form nil)
+     (herbarium-error (e)
+       (or (null ,expected-code)
+           (eq (herbarium-error-code e) ,expected-code)))))
+
+(defun %curl (args &key input-file)
+  "Invoke curl with explicit argv and return (values exit-code stdout stderr)."
+  (let ((out "") (err "") (rc 1))
+    (with-output-to-string (os)
+      (with-output-to-string (es)
+        (let ((proc (sb-ext:run-program
+                     "/usr/bin/curl" args
+                     :input (when input-file (sb-ext:parse-native-namestring input-file))
+                     :output os :error es :search nil :wait t)))
+          (setf rc (sb-ext:process-exit-code proc)))
+        (setf err (get-output-stream-string es)))
+      (setf out (get-output-stream-string os)))
+    (values rc out err)))
+
+(defun %http-req (method url &key token body-string upload-file output-file head-only)
+  "Perform HTTP request via curl and return (values http-status body-or-headers)."
+  (let* ((args (append (list "-sS" "-w" "\n__STATUS__%{http_code}")
+                       (if head-only (list "-I") (list "-X" method))
+                       (when token (list "-H" (format nil "Authorization: Bearer ~A" token)))
+                       (when body-string (list "-H" "Content-Type: application/x-sexp" "--data-binary" body-string))
+                       (when upload-file (list "-T" upload-file))
+                       (when output-file (list "-o" output-file))
+                       (list url))))
+    (multiple-value-bind (rc out err) (%curl args)
+      (declare (ignore rc err))
+      (let ((marker (search "__STATUS__" out :from-end t)))
+        (if marker
+            (values (parse-integer (string-trim '(#\Space #\Tab #\Newline #\Return)
+                                                (subseq out (+ marker 10))))
+                    (subseq out 0 (max 0 (1- marker))))
+            (values 0 out))))))
+
+(defun %write-file (path content)
+  (ensure-directories-exist (sb-ext:parse-native-namestring path))
+  (with-open-file (out path :direction :output :if-exists :supersede :external-format :utf-8)
+    (write-string content out))
+  path)
+
+(defun %read-file (path)
+  (with-open-file (in path :direction :input :external-format :utf-8)
+    (let ((s (make-string-output-stream)))
+      (loop for line = (read-line in nil nil)
+            while line
+            do (write-string line s)
+               (write-char #\Newline s))
+      (get-output-stream-string s))))
+
+(defun run-all-tests ()
+  (format t "~&Running Herbarium v1 test suite...~%")
+
+  ;; 1. Pure-CL SHA-256 NIST vectors & constant-time string=
+  (check "SHA-256 empty string matches NIST vector"
+         (string= (sha256-string-hex "")
+                  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"))
+  (check "SHA-256 \"abc\" matches NIST vector"
+         (string= (sha256-string-hex "abc")
+                  "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"))
+  (check "SHA-256 multi-block message matches NIST vector"
+         (string= (sha256-string-hex "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")
+                  "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"))
+  (check "constant-time-string= distinguishes equal, mismatched, and different-length strings"
+         (and (constant-time-string= "abcdef" "abcdef")
+              (not (constant-time-string= "abcdef" "abcdeg"))
+              (not (constant-time-string= "abc" "abcd"))))
+  (let ((tok (generate-random-token :bytes 32)))
+    (check "generate-random-token returns 64-char hex token"
+           (valid-sha256-p tok)))
+
+  ;; 2. Pure-data reader security
+  (check "reject #. read-eval"
+         (signals-herbarium :invalid-sexp (read-pure-sexp-string "(:a #.(+ 1 2))")))
+  (check "reject quote macro"
+         (signals-herbarium :invalid-sexp (read-pure-sexp-string "(:a 'b)")))
+  (check "reject package-qualified symbol"
+         (signals-herbarium :invalid-sexp (read-pure-sexp-string "(:a cl:t)")))
+  (check "reject bare non-boolean symbol"
+         (signals-herbarium :invalid-sexp (read-pure-sexp-string "(:a evil)")))
+
+  ;; 3. Channel glob & token auth ACLs
+  (check "channel-glob-match-p handles *, prefix*, and exact matches"
+         (and (channel-glob-match-p "*" "desktop/x86_64")
+              (channel-glob-match-p "desktop/*" "desktop/x86_64")
+              (channel-glob-match-p "desktop/*" "desktop/aarch64/staging")
+              (not (channel-glob-match-p "desktop/*" "init/x86_64"))
+              (channel-glob-match-p "desktop/x86_64" "desktop/x86_64")))
+
+  (let* ((admin-tok "admin-secret-token-1")
+         (desk-tok  "desktop-builder-token-2")
+         (auth (make-sexp-token-auth
+                :public-read-p t
+                :tokens (list (list :name "admin" :sha256 (hash-bearer-token admin-tok)
+                                    :roles '(:admin) :channels '("*") :enabled t)
+                              (list :name "desktop-ci" :sha256 (hash-bearer-token desk-tok)
+                                    :roles '(:publish) :channels '("desktop/*") :enabled t)))))
+    (multiple-value-bind (ok) (authorize-request auth nil :read)
+      (check "public-read allows anonymous :read" ok))
+    (multiple-value-bind (ok _p _r st) (authorize-request auth nil :publish :channel "desktop/x86_64")
+      (declare (ignore _p _r))
+      (check "anonymous :publish rejected with 401" (and (not ok) (= st 401))))
+    (multiple-value-bind (ok p) (authorize-request auth desk-tok :publish :channel "desktop/x86_64")
+      (check "scoped desktop token allows :publish on desktop/x86_64"
+             (and ok (string= p "desktop-ci"))))
+    (multiple-value-bind (ok _p _r st) (authorize-request auth desk-tok :publish :channel "init/x86_64")
+      (declare (ignore _p _r))
+      (check "scoped desktop token rejected on init/x86_64 with 403"
+             (and (not ok) (= st 403))))
+    (multiple-value-bind (ok _p _r st) (authorize-request auth desk-tok :gc)
+      (declare (ignore _p _r))
+      (check "publish-only token rejected on :gc with 403"
+             (and (not ok) (= st 403))))
+    (multiple-value-bind (ok p) (authorize-request auth admin-tok :gc)
+      (check "admin token allows :gc" (and ok (string= p "admin"))))
+
+    ;; 4. Live HTTP/1.1 Server End-to-End Tests
+    (let* ((tmp (format nil "/tmp/herbarium-test-~D" (sb-posix:getpid)))
+           (root (format nil "~A/store" tmp))
+           (key-path (format nil "~A/signing_ed25519" tmp))
+           (blob1 (format nil "~A/payload1.tar.zst" tmp))
+           (blob2 (format nil "~A/orphan.tar.zst" tmp))
+           (dl-blob (format nil "~A/downloaded.tar.zst" tmp))
+           (dl-idx (format nil "~A/index.sexp" tmp))
+           (dl-sig (format nil "~A/index.sexp.sig" tmp)))
+      (unwind-protect
+           (progn
+             (ensure-directories-exist (sb-ext:parse-native-namestring (format nil "~A/" tmp)))
+             (sb-ext:run-program "/usr/bin/ssh-keygen"
+                                 (list "-q" "-t" "ed25519" "-N" "" "-C" "herbarium@test" "-f" key-path)
+                                 :wait t)
+             (let* ((pub-key (string-trim '(#\Space #\Tab #\Newline #\Return)
+                                          (%read-file (format nil "~A.pub" key-path))))
+                    (store (make-fs-herbarium-store :registry-name "lan"
+                                                    :root-dir root
+                                                    :signing-key-path key-path))
+                    (server (make-herbarium-server :host "127.0.0.1" :port 0
+                                                   :store store :auth auth
+                                                   :log-stream nil)))
+               (start-herbarium-server server)
+               (unwind-protect
+                    (let* ((base (format nil "http://127.0.0.1:~D" (server-port server)))
+                           (payload1 "herbarium-live-bundle-payload-001-bytes")
+                           (sha1 (sha256-string-hex payload1))
+                           (payload2 "herbarium-orphan-blob-for-gc-sweep")
+                           (sha2 (sha256-string-hex payload2)))
+                      (%write-file blob1 payload1)
+                      (%write-file blob2 payload2)
+
+                      ;; 4a. GET /v1/health
+                      (multiple-value-bind (st body) (%http-req "GET" (format nil "~A/v1/health" base))
+                        (let ((parsed (read-pure-sexp-string body)))
+                          (check "GET /v1/health returns 200 pure-data stats"
+                                 (and (= st 200) (getf parsed :ok)
+                                      (string= (getf parsed :service) "herbarium")))))
+
+                      ;; 4b. Unauthenticated PUT -> 401
+                      (multiple-value-bind (st)
+                          (%http-req "PUT" (format nil "~A/v1/blobs/~A.tar.zst" base sha1)
+                                     :upload-file blob1)
+                        (check "unauthenticated PUT blob rejected with 401" (= st 401)))
+
+                      ;; 4c. SHA-256 mismatch on PUT -> 400
+                      (multiple-value-bind (st)
+                          (%http-req "PUT" (format nil "~A/v1/blobs/~A.tar.zst" base sha2)
+                                     :token desk-tok :upload-file blob1)
+                        (check "PUT blob with mismatched SHA-256 rejected with 400" (= st 400)))
+
+                      ;; 4d. Valid PUT blob -> 201 Created, repeat -> 200 OK
+                      (multiple-value-bind (st1 b1)
+                          (%http-req "PUT" (format nil "~A/v1/blobs/~A.tar.zst" base sha1)
+                                     :token desk-tok :upload-file blob1)
+                        (let ((r1 (read-pure-sexp-string b1)))
+                          (check "PUT valid blob returns 201 Created"
+                                 (and (= st1 201) (getf r1 :created) (string= (getf r1 :sha256) sha1)))))
+                      (multiple-value-bind (st2 b2)
+                          (%http-req "PUT" (format nil "~A/v1/blobs/~A.tar.zst" base sha1)
+                                     :token desk-tok :upload-file blob1)
+                        (let ((r2 (read-pure-sexp-string b2)))
+                          (check "idempotent repeat PUT returns 200 with :created nil"
+                                 (and (= st2 200) (null (getf r2 :created))))))
+
+                      ;; Upload orphan blob2 for later GC test
+                      (%http-req "PUT" (format nil "~A/v1/blobs/~A.tar.zst" base sha2)
+                                 :token admin-tok :upload-file blob2)
+
+                      ;; 4e. Channel ACL enforcement on POST /v1/publish
+                      (let ((init-pub (render-pure-sexp
+                                       (list :channel "init/x86_64" :slot :init :arch :x86_64
+                                             :id "gen-001" :sha256 sha1))))
+                        (multiple-value-bind (st)
+                            (%http-req "POST" (format nil "~A/v1/publish" base)
+                                       :token desk-tok :body-string init-pub)
+                          (check "POST /v1/publish enforces channel glob ACL (403)" (= st 403))))
+
+                      ;; 4f. Valid POST /v1/publish on desktop/x86_64/staging
+                      (let ((pub-body (render-pure-sexp
+                                       (list :channel "desktop/x86_64/staging"
+                                             :slot :desktop :arch :x86_64
+                                             :id "gen-001" :sha256 sha1
+                                             :description "First Herbarium bundle"
+                                             :abi-requires '(:glibc-min "2.38" :wlroots "0.20")))))
+                        (multiple-value-bind (st body)
+                            (%http-req "POST" (format nil "~A/v1/publish" base)
+                                       :token desk-tok :body-string pub-body)
+                          (let ((r (read-pure-sexp-string body)))
+                            (check "POST /v1/publish updates & signs index.sexp"
+                                   (and (= st 200) (getf r :ok) (getf r :signed-p))))))
+
+                      ;; 4g. GET /index.sexp + GET /index.sexp.sig -> real Ed25519 verify!
+                      (multiple-value-bind (st-i)
+                          (%http-req "GET" (format nil "~A/index.sexp" base) :output-file dl-idx)
+                        (multiple-value-bind (st-s)
+                            (%http-req "GET" (format nil "~A/index.sexp.sig" base) :output-file dl-sig)
+                          (let ((v (verify-index-signature dl-idx dl-sig (list pub-key))))
+                            (check "GET /index.sexp + .sig passes real OpenSSH Ed25519 verification"
+                                   (and (= st-i 200) (= st-s 200) (getf v :verified))))))
+
+                      ;; 4h. HEAD + GET /blobs/<sha>.tar.zst
+                      (multiple-value-bind (st-h hdrs)
+                          (%http-req "HEAD" (format nil "~A/blobs/~A.tar.zst" base sha1) :head-only t)
+                        (check "HEAD /blobs/<sha>.tar.zst returns 200 with ETag"
+                               (and (= st-h 200) (search sha1 hdrs))))
+                      (multiple-value-bind (st-g)
+                          (%http-req "GET" (format nil "~A/blobs/~A.tar.zst" base sha1) :output-file dl-blob)
+                        (check "GET /blobs/<sha>.tar.zst streams exact SHA-256 verified bytes"
+                               (and (= st-g 200)
+                                    (string= (compute-file-sha256 dl-blob) sha1))))
+
+                      ;; 4i. POST /v1/promote (staging -> stable)
+                      (let ((prom-body (render-pure-sexp
+                                        (list :from-channel "desktop/x86_64/staging"
+                                              :to-channel "desktop/x86_64"
+                                              :id "gen-001"))))
+                        (multiple-value-bind (st-d)
+                            (%http-req "POST" (format nil "~A/v1/promote" base)
+                                       :token desk-tok :body-string prom-body)
+                          (check "POST /v1/promote requires :promote role (403 for publish-only)"
+                                 (= st-d 403)))
+                        (multiple-value-bind (st-a body)
+                            (%http-req "POST" (format nil "~A/v1/promote" base)
+                                       :token admin-tok :body-string prom-body)
+                          (let ((r (read-pure-sexp-string body)))
+                            (check "POST /v1/promote copies entry to stable channel and re-signs"
+                                   (and (= st-a 200) (getf r :signed-p)
+                                        (string= (getf r :to-channel) "desktop/x86_64"))))))
+
+                      ;; 4j. POST /v1/gc (dry-run then real sweep)
+                      (multiple-value-bind (st-dry b-dry)
+                          (%http-req "POST" (format nil "~A/v1/gc" base)
+                                     :token admin-tok
+                                     :body-string (render-pure-sexp '(:grace-seconds 0 :dry-run t)))
+                        (let ((r (read-pure-sexp-string b-dry)))
+                          (check "POST /v1/gc :dry-run identifies orphan blob without deleting"
+                                 (and (= st-dry 200)
+                                      (= (getf r :deleted-count) 1)
+                                      (= (getf r :kept-blobs) 1)
+                                      (store-blob-exists-p store sha2)))))
+                      (multiple-value-bind (st-gc b-gc)
+                          (%http-req "POST" (format nil "~A/v1/gc" base)
+                                     :token admin-tok
+                                     :body-string (render-pure-sexp '(:grace-seconds 0 :dry-run nil)))
+                        (let ((r (read-pure-sexp-string b-gc)))
+                          (check "POST /v1/gc deletes orphan blob while preserving referenced blob"
+                                 (and (= st-gc 200)
+                                      (= (getf r :deleted-count) 1)
+                                      (not (store-blob-exists-p store sha2))
+                                      (store-blob-exists-p store sha1))))))
+                 (stop-herbarium-server server))))
+        (ignore-errors
+          (sb-ext:run-program "/usr/bin/rm" (list "-rf" tmp) :wait t)))))
+
+  (format t "~&Herbarium tests complete: ~D passed, ~D failed.~%" *pass* *fail*)
+  (sb-ext:exit :code (if (zerop *fail*) 0 1)))
+
+(run-all-tests)
