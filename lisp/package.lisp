@@ -52,6 +52,7 @@
    #:store-publish-entry
    #:store-promote-entry
    #:store-gc-blobs
+   #:store-list-channels
    #:store-stats
    #:fs-herbarium-store
    #:store-root-dir
@@ -68,6 +69,11 @@
    #:start-herbarium-server
    #:stop-herbarium-server
    #:run-herbarium-server
+   ;; Stdio MCP Server
+   #:json-encode-string
+   #:json-parse-string
+   #:mcp-handle-json-line
+   #:run-mcp-stdio-server
    ;; CLI
    #:parse-cli-args
    #:herbariumd-cli-main))

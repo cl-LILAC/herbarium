@@ -16,6 +16,8 @@
   (format stream "      Hash TOKEN (or generate a fresh 256-bit token) into a SHA-256 hex digest~%~%")
   (format stream "  gc --config PATH [--keep N] [--grace SECONDS] [--dry-run]~%")
   (format stream "      Run mark-and-sweep garbage collection over unreferenced blobs~%~%")
+  (format stream "  mcp (--config PATH | --url URL [--ca-cert PATH] [--token-file PATH])~%")
+  (format stream "      Run stdio JSON-RPC 2.0 MCP server exposing Herbarium tools~%~%")
   (format stream "  -h, --help      Show this help message~%")
   (format stream "  --version       Show version information~%")
   (finish-output stream))
@@ -120,6 +122,27 @@
          (unless cfg
            (return-from parse-cli-args (list :command :error :error "gc requires --config PATH")))
          (list :command :gc :config cfg :keep keep :grace grace :dry-run dry-run)))
+      ((string= cmd "mcp")
+       (let ((cfg nil) (url nil) (ca nil) (tok nil))
+         (flet ((need (f)
+                  (unless tail (return-from parse-cli-args
+                                 (list :command :error :error (format nil "Missing value after ~A" f))))
+                  (pop tail)))
+           (loop while tail do
+             (let ((tok-arg (pop tail)))
+               (cond
+                 ((or (string= tok-arg "-h") (string= tok-arg "--help"))
+                  (return-from parse-cli-args (list :command :help)))
+                 ((or (string= tok-arg "-c") (string= tok-arg "--config")) (setf cfg (need tok-arg)))
+                 ((string= tok-arg "--url") (setf url (need tok-arg)))
+                 ((string= tok-arg "--ca-cert") (setf ca (need tok-arg)))
+                 ((string= tok-arg "--token-file") (setf tok (need tok-arg)))
+                 (t (return-from parse-cli-args
+                      (list :command :error :error (format nil "Unknown mcp option ~S" tok-arg))))))))
+         (unless (or cfg url)
+           (return-from parse-cli-args
+             (list :command :error :error "mcp requires --config PATH or --url URL")))
+         (list :command :mcp :config cfg :url url :ca-cert ca :token-file tok)))
       (t
        (list :command :error :error (format nil "Unknown command ~S" cmd))))))
 
@@ -218,6 +241,19 @@
                                        :dry-run (getf opts :dry-run))))
              (write-string (render-pure-sexp res :pretty t))
              (finish-output)
+             (sb-ext:exit :code 0)))
+          (:mcp
+           (let ((backend
+                   (if (getf opts :config)
+                       (let ((cfg (read-server-config (getf opts :config))))
+                         (list :store (make-fs-herbarium-store
+                                       :registry-name (getf cfg :registry)
+                                       :root-dir (getf cfg :root-dir)
+                                       :signing-key-path (getf cfg :signing-key))))
+                       (list :url (getf opts :url)
+                             :ca-cert (getf opts :ca-cert)
+                             :token-file (getf opts :token-file)))))
+             (run-mcp-stdio-server backend)
              (sb-ext:exit :code 0)))
           (:serve
            (let* ((cfg (read-server-config (getf opts :config)))

@@ -250,6 +250,11 @@
             ((and (string= method "GET") (string= path "/v1/health"))
              (%send-sexp stream 200 (store-stats store)))
 
+            ;; GET /v1/channels
+            ((and (string= method "GET") (string= path "/v1/channels"))
+             (%require-auth server headers :read)
+             (%send-sexp stream 200 (store-list-channels store)))
+
             ;; GET /index.sexp
             ((and (or (string= method "GET") (string= method "HEAD"))
                   (string= path "/index.sexp"))

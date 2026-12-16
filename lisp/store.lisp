@@ -20,6 +20,7 @@
 (defgeneric store-publish-entry (store &key channel slot arch id sha256 description abi-requires git set-latest))
 (defgeneric store-promote-entry (store &key from-channel to-channel id set-latest))
 (defgeneric store-gc-blobs (store &key keep-per-channel grace-seconds dry-run))
+(defgeneric store-list-channels (store))
 (defgeneric store-stats (store))
 
 (defclass fs-herbarium-store (herbarium-store)
@@ -287,6 +288,29 @@
               :deleted-count (length deleted-blobs)
               :deleted-blobs (nreverse deleted-blobs)
               :reclaimed-bytes reclaimed-bytes)))))
+
+(defmethod store-list-channels ((store fs-herbarium-store))
+  (sb-thread:with-mutex ((%store-lock store))
+    (let* ((has-index (%file-p (%store-index-path store)))
+           (index (if has-index (%store-load-or-empty-index-unlocked store) nil))
+           (rows (when index
+                   (mapcar (lambda (ch)
+                             (let* ((entries (getf ch :entries))
+                                    (latest-id (getf ch :latest))
+                                    (latest-entry (when latest-id (index-find-entry ch latest-id))))
+                               (list :name (getf ch :name)
+                                     :slot (getf ch :slot)
+                                     :arch (getf ch :arch)
+                                     :latest latest-id
+                                     :entry-count (length entries)
+                                     :latest-created-at (when latest-entry (getf latest-entry :created-at))
+                                     :latest-size-bytes (when latest-entry (getf latest-entry :size-bytes))
+                                     :latest-description (when latest-entry (getf latest-entry :description)))))
+                           (getf index :channels)))))
+      (list :ok t
+            :registry (store-registry-name store)
+            :count (length rows)
+            :channels rows))))
 
 (defmethod store-stats ((store fs-herbarium-store))
   (sb-thread:with-mutex ((%store-lock store))

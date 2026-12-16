@@ -293,7 +293,50 @@
                                  (and (= st-gc 200)
                                       (= (getf r :deleted-count) 1)
                                       (not (store-blob-exists-p store sha2))
-                                      (store-blob-exists-p store sha1))))))
+                                      (store-blob-exists-p store sha1)))))
+
+                      ;; 4k. GET /v1/channels
+                      (multiple-value-bind (st-ch b-ch)
+                          (%http-req "GET" (format nil "~A/v1/channels" base))
+                        (let ((r (read-pure-sexp-string b-ch)))
+                          (check "GET /v1/channels returns summary of both staging and stable channels"
+                                 (and (= st-ch 200) (getf r :ok) (= (getf r :count) 2)))))
+
+                      ;; 4l. Stdio JSON-RPC 2.0 MCP server (initialize, tools/list, tools/call)
+                      (let* ((mcp-backend (list :store store))
+                             (r-init (json-parse-string
+                                      (mcp-handle-json-line
+                                       mcp-backend
+                                       "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}")))
+                             (r-list (json-parse-string
+                                      (mcp-handle-json-line
+                                       mcp-backend
+                                       "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}")))
+                             (r-ch (json-parse-string
+                                    (mcp-handle-json-line
+                                     mcp-backend
+                                     "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"herbarium_list_channels\",\"arguments\":{}}}")))
+                             (r-gens (json-parse-string
+                                      (mcp-handle-json-line
+                                       mcp-backend
+                                       "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"herbarium_list_generations\",\"arguments\":{\"channel\":\"desktop/x86_64\"}}}")))
+                             (r-notif (mcp-handle-json-line
+                                       mcp-backend
+                                       "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")))
+                        (check "MCP initialize returns protocolVersion & herbarium serverInfo"
+                               (and (string= (gethash "name" (gethash "serverInfo" (gethash "result" r-init))) "herbarium")
+                                    (null r-notif)))
+                        (check "MCP tools/list exposes all 5 Herbarium tools"
+                               (= (length (gethash "tools" (gethash "result" r-list))) 5))
+                        (check "MCP herbarium_list_channels returns 2 channels"
+                               (let* ((txt (gethash "text" (first (gethash "content" (gethash "result" r-ch)))))
+                                      (sexp (read-pure-sexp-string txt)))
+                                 (and (getf sexp :ok) (= (getf sexp :count) 2))))
+                        (check "MCP herbarium_list_generations filters by channel"
+                               (let* ((txt (gethash "text" (first (gethash "content" (gethash "result" r-gens)))))
+                                      (sexp (read-pure-sexp-string txt)))
+                                 (and (getf sexp :ok) (= (getf sexp :count) 1)
+                                      (string= (getf (first (getf sexp :generations)) :id) "gen-001"))))))
                  (stop-herbarium-server server))))
         (ignore-errors
           (sb-ext:run-program "/usr/bin/rm" (list "-rf" tmp) :wait t)))))

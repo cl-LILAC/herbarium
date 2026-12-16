@@ -14,6 +14,7 @@ It stores content-addressed `.tar.zst` generation bundles alongside a pure-data,
 | Method & Path | Auth Role | Purpose |
 |---|---|---|
 | `GET /v1/health` | public | Pure-data S-exp health & storage stats |
+| `GET /v1/channels` | `:read` (or `:public-read t`) | Compact channel summary (latest IDs, counts, sizes) |
 | `GET /index.sexp` | `:read` (or `:public-read t`) | Current signed channel index |
 | `GET /index.sexp.sig` | `:read` (or `:public-read t`) | OpenSSH Ed25519 signature over `index.sexp` |
 | `GET` / `HEAD /blobs/<sha256>.tar.zst` | `:read` (or `:public-read t`) | Streaming bundle download (`ETag` + immutable cache header) |
@@ -29,4 +30,7 @@ make build
 
 ./build/herbariumd init --root /srv/herbarium --bind 0.0.0.0 --port 8740
 ./build/herbariumd serve --config /srv/herbarium/herbarium.sexp
+
+# Native stdio JSON-RPC 2.0 MCP server (local store or remote HTTPS):
+./build/herbariumd mcp --url https://herb.watson.lan --ca-cert ~/.config/lilac/watson-lan-caddy-ca.crt
 ```
