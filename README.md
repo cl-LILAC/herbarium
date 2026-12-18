@@ -23,6 +23,26 @@ It stores content-addressed `.tar.zst` generation bundles alongside a pure-data,
 | `POST /v1/promote` | `:promote` + target channel ACL | Promotes an entry across channels without re-uploading |
 | `POST /v1/gc` | `:gc` | Mark-and-sweep unreferenced blobs + optional channel retention |
 
+## Saved desktop generations
+
+LILAC's Save World can publish a child to an explicit channel such as
+`local/lab`. Use a publish token scoped to that channel. The registry signs the
+index as usual. The signature authenticates the registry's assertion about the
+bytes. It gives a local build no extra release or review status.
+
+The v1 entry keeps its own SHA-256 digest and an optional `:world` property
+on the `"generix"` row in `:git`. The row records the parent ID and digest.
+When available it also records the OS snapshot name, its 32-character
+uppercase hexadecimal restore ID and the SBCL version. Older entries without
+ancestry remain valid. The registry rejects self-parenting, malformed or
+duplicate ancestry, and attempts to change the bytes or ancestry of an
+existing world ID in a channel. Choose a fresh ID for a new build.
+
+The bundle can include edited source, an ordered Lisp journal, assets and
+compiler paths. Review the complete archive before publishing. Keep credentials
+and personal data outside the editable tree. A parent reference is historical
+metadata. Keep any parent needed for rollback installed or retained separately.
+
 ## Quickstart
 ```sh
 make test

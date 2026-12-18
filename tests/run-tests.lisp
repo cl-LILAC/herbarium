@@ -110,6 +110,7 @@
   ;; Save World extends the signed source row. Old v1 clients can still read it.
   (let* ((digest (make-string 64 :initial-element #\a))
          (world (list :parent "gen-001" :parent-sha256 digest :os-snapshot "os-002"
+                      :os-restore-id (make-string 32 :initial-element #\A)
                       :sbcl-version "2.6.11"))
          (entry (list :id "gen-002" :sha256 digest :size-bytes 42 :created-at 10
                       :blob "blobs/g2.tar.zst" :git (list (list :repo "generix" :world world))))
@@ -120,6 +121,25 @@
            (equal world (herbarium::%entry-world
                          (herbarium::index-find-entry
                           (herbarium::index-find-channel index "personal/dev") "gen-002"))))
+    (check "old world metadata with no restore identity is accepted"
+           (let ((old (copy-tree entry)))
+             (remf (getf (first (getf old :git)) :world) :os-restore-id)
+             (herbarium::%validate-index-entry old)))
+    (check "a duplicate ancestry key is ambiguous"
+           (signals-herbarium :invalid-schema
+             (let ((bad (copy-tree entry)))
+               (setf (getf (first (getf bad :git)) :world) (list* :parent "gen-004" world))
+               (herbarium::%validate-index-entry bad))))
+    (check "a restore identity requires a named OS snapshot"
+           (signals-herbarium :invalid-schema
+             (let ((bad (copy-tree entry)))
+               (remf (getf (first (getf bad :git)) :world) :os-snapshot)
+               (herbarium::%validate-index-entry bad))))
+    (check "malformed OS restore identity is rejected"
+           (signals-herbarium :invalid-schema
+             (let ((bad (copy-tree entry)))
+               (setf (getf (getf (first (getf bad :git)) :world) :os-restore-id) "bad")
+               (herbarium::%validate-index-entry bad))))
     (check "a signed world cannot be replaced with different bytes at the same id"
            (signals-herbarium :world-conflict
              (herbarium::index-upsert-entry
