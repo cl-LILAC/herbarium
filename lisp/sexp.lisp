@@ -294,11 +294,16 @@
        (evenp (length form))
        (loop for (k nil) on form by #'cddr always (keywordp k))))
 
+(defun %unique-plist-p (form)
+  (and (%plist-p form)
+       (loop for (key nil . rest) on form by #'cddr
+             never (loop for (other nil) on rest by #'cddr thereis (eq key other)))))
+
 (defun %plist-has-key-p (plist key)
   (loop for (k nil) on plist by #'cddr thereis (eq k key)))
 
 (defun %check-known-keys (plist allowed context)
-  (unless (%plist-p plist)
+  (unless (%unique-plist-p plist)
     (%herr 400 :invalid-schema "~A must be a keyword plist" context))
   (loop for (k nil) on plist by #'cddr
         unless (member k allowed :test #'eq)
@@ -326,6 +331,10 @@
         (%herr 400 :invalid-schema ":wlroots must be a non-empty string")))
     abi))
 
+(defun %restore-id-p (value)
+  (and (stringp value) (= 32 (length value))
+       (every (lambda (ch) (find ch "0123456789ABCDEF")) value)))
+
 (defun %entry-world (entry)
   "Read the optional lineage attached to Generix's v1 source record."
   (let ((seen nil))
@@ -333,13 +342,16 @@
       (let ((world (getf row :world)))
         (when world
           (unless (and (not seen) (equal "generix" (getf row :repo))
-                       (%plist-p world)
+                       (%unique-plist-p world)
                        (loop for (k nil) on world by #'cddr
-                             always (member k '(:parent :parent-sha256 :os-snapshot :sbcl-version)))
+                             always (member k '(:parent :parent-sha256 :os-snapshot :os-restore-id :sbcl-version)))
                        (valid-slug-p (getf world :parent))
                        (not (equal (getf entry :id) (getf world :parent)))
                        (valid-sha256-p (getf world :parent-sha256))
                        (or (null (getf world :os-snapshot)) (valid-slug-p (getf world :os-snapshot)))
+                       (or (null (getf world :os-restore-id))
+                           (and (getf world :os-snapshot)
+                                (%restore-id-p (getf world :os-restore-id))))
                        (typep (getf world :sbcl-version) '(or null string)))
             (%herr 400 :invalid-schema "Invalid signed world ancestry for ~A" (getf entry :id)))
           (setf seen world))))))
@@ -369,7 +381,7 @@
     (unless (and (integerp size-bytes) (>= size-bytes 0))
       (%herr 400 :invalid-schema "Entry ~A :size-bytes must be a non-negative integer" id))
     (%validate-abi-requires abi)
-    (when (and git (not (and (listp git) (every #'%plist-p git))))
+    (when (and git (not (and (listp git) (every #'%unique-plist-p git))))
       (%herr 400 :invalid-schema "Entry ~A :git must be a list of plists" id))
     (%entry-world entry)
     (append (list :id id
