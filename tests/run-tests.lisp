@@ -107,6 +107,29 @@
   (check "reject bare non-boolean symbol"
          (signals-herbarium :invalid-sexp (read-pure-sexp-string "(:a evil)")))
 
+  ;; Save World extends the signed source row. Old v1 clients can still read it.
+  (let* ((digest (make-string 64 :initial-element #\a))
+         (world (list :parent "gen-001" :parent-sha256 digest :os-snapshot "os-002"
+                      :sbcl-version "2.6.11"))
+         (entry (list :id "gen-002" :sha256 digest :size-bytes 42 :created-at 10
+                      :blob "blobs/g2.tar.zst" :git (list (list :repo "generix" :world world))))
+         (index (herbarium::index-upsert-entry
+                 (herbarium::empty-registry-index) :channel "personal/dev" :slot :desktop :arch :x86_64
+                 :entry entry)))
+    (check "world survives channel validation"
+           (equal world (herbarium::%entry-world
+                         (herbarium::index-find-entry
+                          (herbarium::index-find-channel index "personal/dev") "gen-002"))))
+    (check "a signed world cannot be replaced with different bytes at the same id"
+           (signals-herbarium :world-conflict
+             (herbarium::index-upsert-entry
+              index :channel "personal/dev" :slot :desktop :arch :x86_64
+              :entry (let ((copy (copy-tree entry))) (setf (getf copy :sha256) (make-string 64 :initial-element #\b)) copy))))
+    (check "world parent cannot be self"
+           (signals-herbarium :invalid-schema
+             (herbarium::%validate-index-entry
+              (list* :id "gen-001" (cddr entry))))))
+
   ;; 3. Channel glob & token auth ACLs
   (check "channel-glob-match-p handles *, prefix*, and exact matches"
          (and (channel-glob-match-p "*" "desktop/x86_64")

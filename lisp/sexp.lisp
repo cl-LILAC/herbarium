@@ -326,6 +326,24 @@
         (%herr 400 :invalid-schema ":wlroots must be a non-empty string")))
     abi))
 
+(defun %entry-world (entry)
+  "Read the optional lineage attached to Generix's v1 source record."
+  (let ((seen nil))
+    (dolist (row (getf entry :git) seen)
+      (let ((world (getf row :world)))
+        (when world
+          (unless (and (not seen) (equal "generix" (getf row :repo))
+                       (%plist-p world)
+                       (loop for (k nil) on world by #'cddr
+                             always (member k '(:parent :parent-sha256 :os-snapshot :sbcl-version)))
+                       (valid-slug-p (getf world :parent))
+                       (not (equal (getf entry :id) (getf world :parent)))
+                       (valid-sha256-p (getf world :parent-sha256))
+                       (or (null (getf world :os-snapshot)) (valid-slug-p (getf world :os-snapshot)))
+                       (typep (getf world :sbcl-version) '(or null string)))
+            (%herr 400 :invalid-schema "Invalid signed world ancestry for ~A" (getf entry :id)))
+          (setf seen world))))))
+
 (defun %validate-index-entry (entry)
   (%check-known-keys entry
                      '(:id :created-at :description :blob :sha256 :size-bytes :abi-requires :git)
@@ -353,6 +371,7 @@
     (%validate-abi-requires abi)
     (when (and git (not (and (listp git) (every #'%plist-p git))))
       (%herr 400 :invalid-schema "Entry ~A :git must be a list of plists" id))
+    (%entry-world entry)
     (append (list :id id
                   :created-at created-at
                   :description (or description "")
@@ -444,6 +463,11 @@
           (when (and arch (not (eq arch (getf existing :arch))))
             (%herr 409 :channel-conflict "Channel ~A has :arch ~S, cannot publish :arch ~S"
                    channel (getf existing :arch) arch))
+          (let ((prior (index-find-entry existing eid)))
+            (when (and prior (or (%entry-world prior) (%entry-world norm-entry))
+                       (or (not (equal (getf prior :sha256) (getf norm-entry :sha256)))
+                           (not (equal (%entry-world prior) (%entry-world norm-entry)))))
+              (%herr 409 :world-conflict "A saved world id cannot be reassigned. Publish a new id.")))
           (let* ((filtered (remove eid (getf existing :entries)
                                    :key (lambda (e) (getf e :id))
                                    :test #'string=))

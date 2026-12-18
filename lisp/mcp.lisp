@@ -344,6 +344,7 @@ Returns pure-data S-exp result."
                              :sha256 (getf e :sha256)
                              :description (getf e :description)
                              :abi-requires (getf e :abi-requires)
+                             :world (%entry-world e)
                              :git (getf e :git))
                        rows)))))
          (list :ok t :count (length rows) :generations (nreverse rows))))
