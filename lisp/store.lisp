@@ -13,14 +13,18 @@
 
 (defgeneric store-read-index (store))
 (defgeneric store-read-signature (store))
+(defgeneric store-read-packages-index (store))
+(defgeneric store-read-packages-signature (store))
 (defgeneric store-blob-path (store sha256))
 (defgeneric store-blob-exists-p (store sha256))
 (defgeneric store-blob-size (store sha256))
 (defgeneric store-put-blob-from-file (store expected-sha256 temp-path))
 (defgeneric store-publish-entry (store &key channel slot arch id sha256 description abi-requires git set-latest))
+(defgeneric store-publish-package-entry (store &key channel slot arch id sha256 description abi-requires git set-latest))
 (defgeneric store-promote-entry (store &key from-channel to-channel id set-latest))
 (defgeneric store-gc-blobs (store &key keep-per-channel grace-seconds dry-run))
 (defgeneric store-list-channels (store))
+(defgeneric store-list-package-channels (store))
 (defgeneric store-stats (store))
 (defgeneric store-staging-dir (store))
 
@@ -47,6 +51,12 @@
 
 (defun %store-sig-path (store)
   (format nil "~A/index.sexp.sig" (store-root-dir store)))
+
+(defun %store-packages-index-path (store)
+  (format nil "~A/packages-index.sexp" (store-root-dir store)))
+
+(defun %store-packages-sig-path (store)
+  (format nil "~A/packages-index.sexp.sig" (store-root-dir store)))
 
 (defun %store-blobs-dir (store)
   (format nil "~A/blobs" (store-root-dir store)))
@@ -76,6 +86,47 @@
     (if (%file-p path)
         (%read-text-file path)
         nil)))
+
+(defmethod store-read-packages-index ((store fs-herbarium-store))
+  (let ((path (%store-packages-index-path store)))
+    (if (%file-p path)
+        (%read-text-file path)
+        nil)))
+
+(defmethod store-read-packages-signature ((store fs-herbarium-store))
+  (let ((path (%store-packages-sig-path store)))
+    (if (%file-p path)
+        (%read-text-file path)
+        nil)))
+
+(defun %store-load-or-empty-packages-index-unlocked (store)
+  (let ((path (%store-packages-index-path store)))
+    (if (%file-p path)
+        (validate-registry-index (read-pure-sexp-file path)
+                                 :allowed-arches *package-allowed-arches*)
+        (empty-registry-index :registry (store-registry-name store)))))
+
+(defun %store-commit-packages-index-unlocked (store index)
+  (let* ((rendered (render-pure-sexp
+                    (validate-registry-index index :allowed-arches *package-allowed-arches*)))
+         (idx-path (%store-packages-index-path store))
+         (sig-path (%store-packages-sig-path store))
+         (key-path (store-signing-key-path store))
+         (signed-p nil))
+    (if key-path
+        (let* ((tmp-dir (%make-temp-dir "herbarium-pkg-commit" (store-staging-dir store)))
+               (tmp-idx (format nil "~A/packages-index.sexp" tmp-dir))
+               (tmp-sig (format nil "~A/packages-index.sexp.sig" tmp-dir)))
+          (unwind-protect
+               (progn
+                 (%write-text-atomic tmp-idx rendered :mode #o644)
+                 (sign-index-file tmp-idx key-path :output-sig-path tmp-sig)
+                 (%write-text-atomic sig-path (%read-text-file tmp-sig) :mode #o644)
+                 (%write-text-atomic idx-path rendered :mode #o644)
+                 (setf signed-p t))
+            (%remove-tree tmp-dir)))
+        (%write-text-atomic idx-path rendered :mode #o644))
+    signed-p))
 
 (defun %store-load-or-empty-index-unlocked (store)
   (let ((path (%store-index-path store)))
@@ -184,6 +235,53 @@
             :blob blob-rel
             :signed-p signed-p))))
 
+(defmethod store-publish-package-entry ((store fs-herbarium-store)
+                                        &key channel (slot :pkg) (arch :any) id sha256
+                                             (description "") abi-requires git (set-latest t))
+  (unless (and (valid-channel-p channel)
+               (>= (length channel) 5)
+               (string= channel "pkg/" :end1 4))
+    (%herr 400 :invalid-channel "Package channel must start with pkg/, got ~S" channel))
+  (unless (eq slot :pkg)
+    (%herr 400 :invalid-slot "Package endpoint requires :slot :pkg, got ~S" slot))
+  (unless (member arch *package-allowed-arches* :test #'eq)
+    (%herr 400 :invalid-arch "Unsupported package arch ~S" arch))
+  (unless (valid-slug-p id)
+    (%herr 400 :invalid-id "Invalid package version id ~S" id))
+  (unless (valid-sha256-p sha256)
+    (%herr 400 :invalid-sha256 "Invalid sha256 ~S" sha256))
+  (sb-thread:with-mutex ((%store-lock store))
+    (unless (store-blob-exists-p store sha256)
+      (%herr 409 :blob-missing "Blob blobs/~A.tar.zst must be uploaded before publishing" sha256))
+    (let* ((size (or (store-blob-size store sha256) 0))
+           (now (get-universal-time))
+           (blob-rel (format nil "blobs/~A.tar.zst" sha256))
+           (entry (append (list :id id
+                                :created-at now
+                                :description (or description "")
+                                :blob blob-rel
+                                :sha256 sha256
+                                :size-bytes size)
+                          (when abi-requires (list :abi-requires abi-requires))
+                          (when git (list :git git))))
+           (base (%store-load-or-empty-packages-index-unlocked store))
+           (updated (index-upsert-entry base
+                                        :channel channel :slot :pkg :arch arch
+                                        :entry entry :set-latest set-latest
+                                        :updated-at now
+                                        :allowed-arches *package-allowed-arches*))
+           (signed-p (%store-commit-packages-index-unlocked store updated)))
+      (list :ok t
+            :registry (store-registry-name store)
+            :channel channel
+            :slot :pkg
+            :arch arch
+            :id id
+            :sha256 sha256
+            :size-bytes size
+            :blob blob-rel
+            :signed-p signed-p))))
+
 (defmethod store-promote-entry ((store fs-herbarium-store)
                                 &key from-channel to-channel id (set-latest t))
   (unless (and (valid-channel-p from-channel) (valid-channel-p to-channel))
@@ -265,6 +363,14 @@
             (let ((rel (getf e :blob)))
               (when (and (stringp rel) (> (length rel) 6))
                 (setf (gethash (subseq rel 6) referenced) t)))))
+        ;; Retain blobs referenced by the separate Tier 2 packages index as well.
+        (when (%file-p (%store-packages-index-path store))
+          (let ((pkg-index (%store-load-or-empty-packages-index-unlocked store)))
+            (dolist (ch (getf pkg-index :channels))
+              (dolist (e (getf ch :entries))
+                (let ((rel (getf e :blob)))
+                  (when (and (stringp rel) (> (length rel) 6))
+                    (setf (gethash (subseq rel 6) referenced) t)))))))
         (when (%dir-p blobs-dir)
           (let ((dir (sb-posix:opendir blobs-dir)))
             (unwind-protect
@@ -319,11 +425,36 @@
             :count (length rows)
             :channels rows))))
 
+(defmethod store-list-package-channels ((store fs-herbarium-store))
+  (sb-thread:with-mutex ((%store-lock store))
+    (let* ((has-index (%file-p (%store-packages-index-path store)))
+           (index (if has-index (%store-load-or-empty-packages-index-unlocked store) nil))
+           (rows (when index
+                   (mapcar (lambda (ch)
+                             (let* ((entries (getf ch :entries))
+                                    (latest-id (getf ch :latest))
+                                    (latest-entry (when latest-id (index-find-entry ch latest-id))))
+                               (list :name (getf ch :name)
+                                     :slot (getf ch :slot)
+                                     :arch (getf ch :arch)
+                                     :latest latest-id
+                                     :entry-count (length entries)
+                                     :latest-created-at (when latest-entry (getf latest-entry :created-at))
+                                     :latest-size-bytes (when latest-entry (getf latest-entry :size-bytes))
+                                     :latest-description (when latest-entry (getf latest-entry :description)))))
+                           (getf index :channels)))))
+      (list :ok t
+            :registry (store-registry-name store)
+            :count (length rows)
+            :channels rows))))
+
 (defmethod store-stats ((store fs-herbarium-store))
   (sb-thread:with-mutex ((%store-lock store))
     (let* ((has-index (%file-p (%store-index-path store)))
            (has-sig (%file-p (%store-sig-path store)))
+           (has-pkg-index (%file-p (%store-packages-index-path store)))
            (index (if has-index (%store-load-or-empty-index-unlocked store) nil))
+           (pkg-index (if has-pkg-index (%store-load-or-empty-packages-index-unlocked store) nil))
            (blobs-dir (%store-blobs-dir store))
            (blob-count 0)
            (blob-bytes 0))
@@ -345,6 +476,8 @@
             :registry (store-registry-name store)
             :has-index has-index
             :has-signature has-sig
+            :has-packages-index has-pkg-index
             :channels (if index (length (getf index :channels)) 0)
+            :package-channels (if pkg-index (length (getf pkg-index :channels)) 0)
             :blobs blob-count
             :blob-bytes blob-bytes))))

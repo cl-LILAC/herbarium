@@ -345,6 +345,99 @@
                           (check "GET /v1/channels returns summary of both staging and stable channels"
                                  (and (= st-ch 200) (getf r :ok) (= (getf r :count) 2)))))
 
+                      ;; 4k-bis. Tier 2 Live Packages Index (/v1/packages/*)
+                      (let* ((pkg-payload "herbarium-calendar-pkg-v0.1.0-payload")
+                             (pkg-sha (sha256-string-hex pkg-payload))
+                             (pkg-blob (format nil "~A/calendar-v0.1.0.tar.zst" tmp))
+                             (dl-pkg-idx (format nil "~A/packages-index.sexp" tmp))
+                             (dl-pkg-sig (format nil "~A/packages-index.sexp.sig" tmp))
+                             (main-idx-before
+                               (progn
+                                 (%http-req "GET" (format nil "~A/index.sexp" base) :output-file dl-idx)
+                                 (%read-file dl-idx))))
+                        (%write-file pkg-blob pkg-payload)
+                        (multiple-value-bind (st-up)
+                            (%http-req "PUT" (format nil "~A/v1/blobs/~A.tar.zst" base pkg-sha)
+                                       :token admin-tok :upload-file pkg-blob)
+                          (check "PUT package blob returns 201 Created" (= st-up 201)))
+
+                        ;; Main /v1/publish MUST still reject :arch :any so legacy clients never break
+                        (multiple-value-bind (st-bad-main)
+                            (%http-req "POST" (format nil "~A/v1/publish" base)
+                                       :token admin-tok
+                                       :body-string (render-pure-sexp
+                                                     (list :channel "desktop/any"
+                                                           :slot :desktop :arch :any
+                                                           :id "gen-any" :sha256 pkg-sha)))
+                          (check "POST /v1/publish rejects :arch :any (isolates legacy /index.sexp)"
+                                 (= st-bad-main 400)))
+
+                        ;; /v1/packages/publish rejects non-pkg/ channel or non-:pkg slot
+                        (multiple-value-bind (st-bad-ch)
+                            (%http-req "POST" (format nil "~A/v1/packages/publish" base)
+                                       :token admin-tok
+                                       :body-string (render-pure-sexp
+                                                     (list :channel "desktop/x86_64"
+                                                           :slot :pkg :arch :any
+                                                           :id "calendar-0.1.0" :sha256 pkg-sha)))
+                          (check "POST /v1/packages/publish rejects non-pkg/ channel"
+                                 (= st-bad-ch 400)))
+
+                        ;; Valid /v1/packages/publish on pkg/calendar with :arch :any
+                        (let ((pkg-pub (render-pure-sexp
+                                        (list :channel "pkg/calendar"
+                                              :slot :pkg :arch :any
+                                              :id "calendar-0.1.0" :sha256 pkg-sha
+                                              :description "Generix Calendar v0.1.0"
+                                              :git (list (list :repo "generix" :tag "pkg/calendar/v0.1.0"
+                                                               :sha "0123456789abcdef0123456789abcdef01234567"
+                                                               :dirty-p nil))))))
+                          (multiple-value-bind (st-pub body-pub)
+                              (%http-req "POST" (format nil "~A/v1/packages/publish" base)
+                                         :token admin-tok :body-string pkg-pub)
+                            (let ((r (read-pure-sexp-string body-pub)))
+                              (check "POST /v1/packages/publish accepts :arch :any and signs packages-index.sexp"
+                                     (and (= st-pub 200) (getf r :ok) (getf r :signed-p)
+                                          (eq (getf r :arch) :any))))))
+
+                        ;; Verify GET /v1/packages/index.sexp + .sig via OpenSSH Ed25519
+                        (multiple-value-bind (st-pi)
+                            (%http-req "GET" (format nil "~A/v1/packages/index.sexp" base)
+                                       :output-file dl-pkg-idx)
+                          (multiple-value-bind (st-ps)
+                              (%http-req "GET" (format nil "~A/v1/packages/index.sexp.sig" base)
+                                         :output-file dl-pkg-sig)
+                            (let ((v (verify-index-signature dl-pkg-idx dl-pkg-sig (list pub-key))))
+                              (check "GET /v1/packages/index.sexp + .sig passes real OpenSSH Ed25519 verification"
+                                     (and (= st-pi 200) (= st-ps 200) (getf v :verified))))))
+
+                        ;; Verify main /index.sexp is completely unchanged
+                        (multiple-value-bind (st-mi)
+                            (%http-req "GET" (format nil "~A/index.sexp" base) :output-file dl-idx)
+                          (check "main /index.sexp remains untouched after /v1/packages/publish"
+                                 (and (= st-mi 200) (string= main-idx-before (%read-file dl-idx)))))
+
+                        ;; Verify GET /v1/packages/channels
+                        (multiple-value-bind (st-pc b-pc)
+                            (%http-req "GET" (format nil "~A/v1/packages/channels" base))
+                          (let ((r (read-pure-sexp-string b-pc)))
+                            (check "GET /v1/packages/channels returns pkg/calendar summary"
+                                   (and (= st-pc 200) (getf r :ok) (= (getf r :count) 1)
+                                        (string= (getf (first (getf r :channels)) :name) "pkg/calendar")
+                                        (eq (getf (first (getf r :channels)) :arch) :any)))))
+
+                        ;; Verify POST /v1/gc keeps blobs referenced ONLY in packages-index.sexp
+                        (multiple-value-bind (st-pgc b-pgc)
+                            (%http-req "POST" (format nil "~A/v1/gc" base)
+                                       :token admin-tok
+                                       :body-string (render-pure-sexp '(:grace-seconds 0 :dry-run nil)))
+                          (let ((r (read-pure-sexp-string b-pgc)))
+                            (check "POST /v1/gc retains blobs referenced only in packages-index.sexp"
+                                   (and (= st-pgc 200)
+                                        (= (getf r :deleted-count) 0)
+                                        (= (getf r :kept-blobs) 2)
+                                        (store-blob-exists-p store pkg-sha))))))
+
                       ;; 4l. Stdio JSON-RPC 2.0 MCP server (initialize, tools/list, tools/call)
                       (let* ((mcp-backend (list :store store))
                              (r-init (json-parse-string

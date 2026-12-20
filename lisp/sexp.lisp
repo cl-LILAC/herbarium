@@ -15,7 +15,10 @@
   "OpenSSH `ssh-keygen -Y` signature namespace shared with LILAC OS clients.")
 
 (defparameter *allowed-arches* '(:x86_64 :aarch64 :i686)
-  "Supported target CPU architectures.")
+  "Supported target CPU architectures for base generation channels.")
+
+(defparameter *package-allowed-arches* '(:any :x86_64 :aarch64 :i686)
+  "Supported target architectures for Tier 2 live package channels.")
 
 (defvar *nonce-counter* 0)
 
@@ -317,13 +320,13 @@
   (validate-registry-index
    (list :version 1 :registry registry :updated-at updated-at :channels nil)))
 
-(defun %validate-abi-requires (abi)
+(defun %validate-abi-requires (abi &key (allowed-arches *allowed-arches*))
   (when abi
     (%check-known-keys abi '(:arch :glibc-min :wlroots) ":abi-requires")
     (let ((arch (getf abi :arch))
           (glibc (getf abi :glibc-min))
           (wlr (getf abi :wlroots)))
-      (when (and arch (not (member arch *allowed-arches* :test #'eq)))
+      (when (and arch (not (member arch allowed-arches :test #'eq)))
         (%herr 400 :invalid-schema "Unsupported :arch ~S in :abi-requires" arch))
       (when (and glibc (not (and (stringp glibc) (plusp (length glibc)))))
         (%herr 400 :invalid-schema ":glibc-min must be a non-empty string"))
@@ -356,7 +359,7 @@
             (%herr 400 :invalid-schema "Invalid signed world ancestry for ~A" (getf entry :id)))
           (setf seen world))))))
 
-(defun %validate-index-entry (entry)
+(defun %validate-index-entry (entry &key (allowed-arches *allowed-arches*))
   (%check-known-keys entry
                      '(:id :created-at :description :blob :sha256 :size-bytes :abi-requires :git)
                      "channel entry")
@@ -380,7 +383,7 @@
       (%herr 400 :invalid-schema "Entry ~A :sha256 must be 64 lowercase hex chars" id))
     (unless (and (integerp size-bytes) (>= size-bytes 0))
       (%herr 400 :invalid-schema "Entry ~A :size-bytes must be a non-negative integer" id))
-    (%validate-abi-requires abi)
+    (%validate-abi-requires abi :allowed-arches allowed-arches)
     (when (and git (not (and (listp git) (every #'%unique-plist-p git))))
       (%herr 400 :invalid-schema "Entry ~A :git must be a list of plists" id))
     (%entry-world entry)
@@ -393,7 +396,7 @@
             (when abi (list :abi-requires abi))
             (when git (list :git git)))))
 
-(defun %validate-index-channel (ch)
+(defun %validate-index-channel (ch &key (allowed-arches *allowed-arches*))
   (%check-known-keys ch '(:name :slot :arch :latest :entries) "channel")
   (let ((name (getf ch :name))
         (slot (getf ch :slot))
@@ -404,14 +407,14 @@
       (%herr 400 :invalid-schema "Invalid channel :name ~S" name))
     (unless (%valid-slot-p slot)
       (%herr 400 :invalid-schema "Invalid channel :slot ~S" slot))
-    (unless (member arch *allowed-arches* :test #'eq)
+    (unless (member arch allowed-arches :test #'eq)
       (%herr 400 :invalid-schema "Unsupported channel :arch ~S" arch))
     (unless (listp entries)
       (%herr 400 :invalid-schema "Channel ~A :entries must be a list" name))
     (let ((seen (make-hash-table :test #'equal))
           (norm nil))
       (dolist (e entries)
-        (let* ((ne (%validate-index-entry e))
+        (let* ((ne (%validate-index-entry e :allowed-arches allowed-arches))
                (eid (getf ne :id)))
           (when (gethash eid seen)
             (%herr 400 :invalid-schema "Duplicate entry :id ~S in channel ~A" eid name))
@@ -423,7 +426,7 @@
           (%herr 400 :invalid-schema "Channel ~A :latest ~S not found in entries" name latest)))
       (list :name name :slot slot :arch arch :latest latest :entries norm))))
 
-(defun validate-registry-index (index)
+(defun validate-registry-index (index &key (allowed-arches *allowed-arches*))
   (%check-known-keys index '(:version :registry :updated-at :channels) "registry index")
   (let ((version (getf index :version))
         (registry (getf index :registry))
@@ -440,7 +443,7 @@
     (let ((seen (make-hash-table :test #'equal))
           (norm nil))
       (dolist (ch channels)
-        (let* ((nch (%validate-index-channel ch))
+        (let* ((nch (%validate-index-channel ch :allowed-arches allowed-arches))
                (cname (getf nch :name)))
           (when (gethash cname seen)
             (%herr 400 :invalid-schema "Duplicate channel ~S" cname))
@@ -461,9 +464,10 @@
             :test #'string=))))
 
 (defun index-upsert-entry (index &key channel slot arch entry (set-latest t)
-                                 (updated-at (get-universal-time)))
-  (let* ((norm-index (validate-registry-index index))
-         (norm-entry (%validate-index-entry entry))
+                                 (updated-at (get-universal-time))
+                                 (allowed-arches *allowed-arches*))
+  (let* ((norm-index (validate-registry-index index :allowed-arches allowed-arches))
+         (norm-entry (%validate-index-entry entry :allowed-arches allowed-arches))
          (eid (getf norm-entry :id))
          (existing (index-find-channel norm-index channel))
          (new-channels nil))
@@ -502,7 +506,8 @@
      (list :version 1
            :registry (getf norm-index :registry)
            :updated-at updated-at
-           :channels new-channels))))
+           :channels new-channels)
+     :allowed-arches allowed-arches)))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Server Configuration Schema (`config.sexp`)

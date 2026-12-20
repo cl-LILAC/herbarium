@@ -255,6 +255,63 @@
              (%require-auth server headers :read)
              (%send-sexp stream 200 (store-list-channels store)))
 
+            ;; GET /v1/packages/channels
+            ((and (string= method "GET") (string= path "/v1/packages/channels"))
+             (%require-auth server headers :read)
+             (%send-sexp stream 200 (store-list-package-channels store)))
+
+            ;; GET /v1/packages/index.sexp
+            ((and (or (string= method "GET") (string= method "HEAD"))
+                  (string= path "/v1/packages/index.sexp"))
+             (%require-auth server headers :read)
+             (let ((text (store-read-packages-index store)))
+               (if text
+                   (%send-response stream 200 "application/x-sexp; charset=utf-8"
+                                   (sb-ext:string-to-octets text :external-format :utf-8)
+                                   :send-body (string= method "GET"))
+                   (%send-error stream 404 :not-found "Package index not initialized yet"))))
+
+            ;; GET /v1/packages/index.sexp.sig
+            ((and (or (string= method "GET") (string= method "HEAD"))
+                  (string= path "/v1/packages/index.sexp.sig"))
+             (%require-auth server headers :read)
+             (let ((text (store-read-packages-signature store)))
+               (if text
+                   (%send-response stream 200 "text/plain; charset=utf-8"
+                                   (sb-ext:string-to-octets text :external-format :utf-8)
+                                   :send-body (string= method "GET"))
+                   (%send-error stream 404 :not-found "Package index signature not found"))))
+
+            ;; POST /v1/packages/publish
+            ((and (string= method "POST") (string= path "/v1/packages/publish"))
+             (let ((len (%parse-content-length headers :required t)))
+               (when (> len *max-sexp-body-bytes*)
+                 (%herr 413 :body-too-large "Request body too large"))
+               (%maybe-send-100-continue stream headers)
+               (let* ((octets (%read-exact-octets stream len))
+                      (body (read-pure-sexp-string
+                             (sb-ext:octets-to-string octets :external-format :utf-8))))
+                 (%check-known-keys body
+                                    '(:channel :slot :arch :id :sha256 :description
+                                      :abi-requires :git :set-latest)
+                                    "package publish payload")
+                 (let ((channel (getf body :channel)))
+                   (%require-auth server headers :publish :channel channel)
+                   (let ((res (store-publish-package-entry
+                               store
+                               :channel channel
+                               :slot (or (getf body :slot) :pkg)
+                               :arch (or (getf body :arch) :any)
+                               :id (getf body :id)
+                               :sha256 (getf body :sha256)
+                               :description (or (getf body :description) "")
+                               :abi-requires (getf body :abi-requires)
+                               :git (getf body :git)
+                               :set-latest (if (%plist-has-key-p body :set-latest)
+                                               (getf body :set-latest)
+                                               t))))
+                     (%send-sexp stream 200 res))))))
+
             ;; GET /index.sexp
             ((and (or (string= method "GET") (string= method "HEAD"))
                   (string= path "/index.sexp"))

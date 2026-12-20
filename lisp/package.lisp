@@ -5,6 +5,7 @@
    #:*herbarium-version*
    #:*signature-namespace*
    #:*allowed-arches*
+   #:*package-allowed-arches*
    #:herbarium-error
    #:herbarium-error-status
    #:herbarium-error-code
@@ -45,14 +46,18 @@
    #:store-registry-name
    #:store-read-index
    #:store-read-signature
+   #:store-read-packages-index
+   #:store-read-packages-signature
    #:store-blob-path
    #:store-blob-exists-p
    #:store-blob-size
    #:store-put-blob-from-file
    #:store-publish-entry
+   #:store-publish-package-entry
    #:store-promote-entry
    #:store-gc-blobs
    #:store-list-channels
+   #:store-list-package-channels
    #:store-stats
    #:fs-herbarium-store
    #:store-root-dir
