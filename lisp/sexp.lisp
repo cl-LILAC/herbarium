@@ -9,7 +9,7 @@
 ;;;   - Ephemeral scratch package deleted on exit (zero symbol-table leaks)
 ;;; ---------------------------------------------------------------------------
 
-(defparameter *herbarium-version* "0.2.1")
+(defparameter *herbarium-version* "0.3.0")
 
 (defparameter *signature-namespace* "lilac-generation-registry"
   "OpenSSH `ssh-keygen -Y` signature namespace shared with LILAC OS clients.")

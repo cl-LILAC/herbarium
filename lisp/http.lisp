@@ -9,9 +9,20 @@
 ;;;   GET  /index.sexp.sig
 ;;;   GET  /blobs/<sha256>.tar.zst   (also HEAD; ETag + immutable Cache-Control)
 ;;;   PUT  /v1/blobs/<sha256>.tar.zst (streams directly to disk, verifies SHA-256)
-;;;   POST /v1/publish               (pure-data S-exp body)
+;;;   POST /v1/publish               (pure-data S-exp body; optional :lease-id)
+;;;   POST /v1/packages/publish      (pure-data S-exp body; optional :lease-id)
 ;;;   POST /v1/promote               (pure-data S-exp body)
 ;;;   POST /v1/gc                    (pure-data S-exp body)
+;;;   GET  /v1/leases                (active channel/resource leases)
+;;;   POST /v1/leases/acquire        (acquire TTL lease + optional :claim-id)
+;;;   POST /v1/leases/renew          (renew channel or train release lease)
+;;;   POST /v1/leases/release        (release lease)
+;;;   GET  /v1/train                 (release train accumulator + active releases)
+;;;   POST /v1/train/stage           (stage merged repo commit into open batch)
+;;;   POST /v1/train/claim           (claim batch + mint authoritative next ID)
+;;;   POST /v1/train/ready           (mark active release :awaiting-approval)
+;;;   POST /v1/train/complete        (mark active release :published)
+;;;   POST /v1/train/cancel          (cancel/supersede active release)
 ;;; ---------------------------------------------------------------------------
 
 (defparameter *max-header-bytes* 16384)
@@ -237,6 +248,19 @@
                                    #\Return #\Newline #\Return #\Newline))
       (finish-output stream))))
 
+(defun %read-sexp-request-body (stream headers &key (required t))
+  (let ((len (%parse-content-length headers :required required)))
+    (when (> len *max-sexp-body-bytes*)
+      (%herr 413 :body-too-large "Request body too large"))
+    (%maybe-send-100-continue stream headers)
+    (if (plusp len)
+        (read-pure-sexp-string
+         (sb-ext:octets-to-string (%read-exact-octets stream len) :external-format :utf-8))
+        nil)))
+
+(defun %train-acl-channel (slot)
+  (format nil "~(~A~)/train" (%normalize-slot (or slot :desktop))))
+
 (defun %handle-http-request (server stream)
   (handler-case
       (multiple-value-bind (method path version headers)
@@ -293,7 +317,7 @@
                              (sb-ext:octets-to-string octets :external-format :utf-8))))
                  (%check-known-keys body
                                     '(:channel :slot :arch :id :sha256 :description
-                                      :abi-requires :git :set-latest)
+                                      :abi-requires :git :set-latest :lease-id :release-lease)
                                     "package publish payload")
                  (let ((channel (getf body :channel)))
                    (%require-auth server headers :publish :channel channel)
@@ -309,7 +333,9 @@
                                :git (getf body :git)
                                :set-latest (if (%plist-has-key-p body :set-latest)
                                                (getf body :set-latest)
-                                               t))))
+                                               t)
+                               :lease-id (getf body :lease-id)
+                               :release-lease (and (getf body :release-lease) t))))
                      (%send-sexp stream 200 res))))))
 
             ;; GET /index.sexp
@@ -377,7 +403,7 @@
                              (sb-ext:octets-to-string octets :external-format :utf-8))))
                  (%check-known-keys body
                                     '(:channel :slot :arch :id :sha256 :description
-                                      :abi-requires :git :set-latest)
+                                      :abi-requires :git :set-latest :lease-id :release-lease)
                                     "publish payload")
                  (let ((channel (getf body :channel)))
                    (%require-auth server headers :publish :channel channel)
@@ -393,7 +419,9 @@
                                :git (getf body :git)
                                :set-latest (if (%plist-has-key-p body :set-latest)
                                                (getf body :set-latest)
-                                               t))))
+                                               t)
+                               :lease-id (getf body :lease-id)
+                               :release-lease (and (getf body :release-lease) t))))
                      (%send-sexp stream 200 res))))))
 
             ;; POST /v1/promote
@@ -440,6 +468,143 @@
                                                 300)
                              :dry-run (and (getf body :dry-run) t))))
                    (%send-sexp stream 200 res)))))
+
+            ;; GET /v1/leases
+            ((and (string= method "GET") (string= path "/v1/leases"))
+             (%require-auth server headers :read)
+             (%send-sexp stream 200 (store-list-leases store)))
+
+            ;; POST /v1/leases/acquire
+            ((and (string= method "POST") (string= path "/v1/leases/acquire"))
+             (let ((body (%read-sexp-request-body stream headers :required t)))
+               (%check-known-keys body '(:resource :holder :scope :ttl-seconds :claim-id)
+                                  "lease acquire payload")
+               (let* ((res-name (getf body :resource))
+                      (principal (%require-auth server headers :publish :channel res-name)))
+                 (%send-sexp stream 200
+                             (store-acquire-lease
+                              store
+                              :resource res-name
+                              :holder (or (getf body :holder) principal)
+                              :scope (or (getf body :scope) "")
+                              :ttl-seconds (getf body :ttl-seconds)
+                              :claim-id (getf body :claim-id))))))
+
+            ;; POST /v1/leases/renew
+            ((and (string= method "POST") (string= path "/v1/leases/renew"))
+             (%require-auth server headers :publish)
+             (let ((body (%read-sexp-request-body stream headers :required t)))
+               (%check-known-keys body '(:lease-id :ttl-seconds) "lease renew payload")
+               (%send-sexp stream 200
+                           (store-renew-lease store
+                                              :lease-id (getf body :lease-id)
+                                              :ttl-seconds (getf body :ttl-seconds)))))
+
+            ;; POST /v1/leases/release
+            ((and (string= method "POST") (string= path "/v1/leases/release"))
+             (let ((body (%read-sexp-request-body stream headers :required t)))
+               (%check-known-keys body '(:lease-id :resource :force) "lease release payload")
+               (let ((force (and (getf body :force) t)))
+                 (%require-auth server headers (if force :admin :publish))
+                 (%send-sexp stream 200
+                             (store-release-lease store
+                                                  :lease-id (getf body :lease-id)
+                                                  :resource (getf body :resource)
+                                                  :force force)))))
+
+            ;; GET /v1/train
+            ((and (string= method "GET") (string= path "/v1/train"))
+             (%require-auth server headers :read)
+             (%send-sexp stream 200 (store-train-status store)))
+
+            ;; POST /v1/train/stage
+            ((and (string= method "POST") (string= path "/v1/train/stage"))
+             (let ((body (%read-sexp-request-body stream headers :required t)))
+               (%check-known-keys body
+                                  '(:slot :repo :commit :summary :agent
+                                    :handbook-commit :requires-host-p :retires-apps)
+                                  "train stage payload")
+               (let* ((slot (or (getf body :slot) :desktop))
+                      (principal (%require-auth server headers :publish
+                                                :channel (%train-acl-channel slot))))
+                 (%send-sexp stream 200
+                             (store-train-stage
+                              store
+                              :slot slot
+                              :repo (getf body :repo)
+                              :commit (getf body :commit)
+                              :summary (getf body :summary)
+                              :agent (or (getf body :agent) principal)
+                              :handbook-commit (getf body :handbook-commit)
+                              :requires-host-p (and (getf body :requires-host-p) t)
+                              :retires-apps (getf body :retires-apps))))))
+
+            ;; POST /v1/train/claim
+            ((and (string= method "POST") (string= path "/v1/train/claim"))
+             (let ((body (%read-sexp-request-body stream headers :required nil)))
+               (when body
+                 (%check-known-keys body
+                                    '(:slot :holder :ttl-seconds :pins :allow-empty :id-prefix)
+                                    "train claim payload"))
+               (let* ((slot (or (getf body :slot) :desktop))
+                      (principal (%require-auth server headers :publish
+                                                :channel (%train-acl-channel slot))))
+                 (%send-sexp stream 200
+                             (store-train-claim
+                              store
+                              :slot slot
+                              :holder (or (getf body :holder) principal)
+                              :ttl-seconds (getf body :ttl-seconds)
+                              :pins (getf body :pins)
+                              :allow-empty (and (getf body :allow-empty) t)
+                              :id-prefix (getf body :id-prefix))))))
+
+            ;; POST /v1/train/ready
+            ((and (string= method "POST") (string= path "/v1/train/ready"))
+             (let ((body (%read-sexp-request-body stream headers :required t)))
+               (%check-known-keys body '(:slot :lease-id :pins :artifacts :notes)
+                                  "train ready payload")
+               (let ((slot (or (getf body :slot) :desktop)))
+                 (%require-auth server headers :publish :channel (%train-acl-channel slot))
+                 (%send-sexp stream 200
+                             (store-train-ready store
+                                                :slot slot
+                                                :lease-id (getf body :lease-id)
+                                                :pins (getf body :pins)
+                                                :artifacts (getf body :artifacts)
+                                                :notes (or (getf body :notes) ""))))))
+
+            ;; POST /v1/train/complete
+            ((and (string= method "POST") (string= path "/v1/train/complete"))
+             (let ((body (%read-sexp-request-body stream headers :required t)))
+               (%check-known-keys body '(:slot :lease-id :notes) "train complete payload")
+               (let ((slot (or (getf body :slot) :desktop)))
+                 (%require-auth server headers :publish :channel (%train-acl-channel slot))
+                 (%send-sexp stream 200
+                             (store-train-complete store
+                                                   :slot slot
+                                                   :lease-id (getf body :lease-id)
+                                                   :notes (or (getf body :notes) ""))))))
+
+            ;; POST /v1/train/cancel
+            ((and (string= method "POST") (string= path "/v1/train/cancel"))
+             (let ((body (%read-sexp-request-body stream headers :required t)))
+               (%check-known-keys body '(:slot :lease-id :requeue :force :reason)
+                                  "train cancel payload")
+               (let ((slot (or (getf body :slot) :desktop))
+                     (force (and (getf body :force) t)))
+                 (%require-auth server headers (if force :admin :publish)
+                                :channel (unless force (%train-acl-channel slot)))
+                 (%send-sexp stream 200
+                             (store-train-cancel
+                              store
+                              :slot slot
+                              :lease-id (getf body :lease-id)
+                              :requeue (if (%plist-has-key-p body :requeue)
+                                           (and (getf body :requeue) t)
+                                           t)
+                              :force force
+                              :reason (or (getf body :reason) ""))))))
 
             (t
              (%send-error stream 404 :not-found (format nil "Unknown route: ~A ~A" method path))))))

@@ -472,8 +472,8 @@
                         (check "MCP initialize returns protocolVersion & herbarium serverInfo"
                                (and (string= (gethash "name" (gethash "serverInfo" (gethash "result" r-init))) "herbarium")
                                     (null r-notif)))
-                        (check "MCP tools/list exposes all 5 Herbarium tools"
-                               (= (length (gethash "tools" (gethash "result" r-list))) 5))
+                        (check "MCP tools/list exposes all 16 Herbarium tools"
+                               (= (length (gethash "tools" (gethash "result" r-list))) 16))
                         (check "MCP herbarium_list_channels returns 2 channels"
                                (let* ((txt (gethash "text" (first (gethash "content" (gethash "result" r-ch)))))
                                       (sexp (read-pure-sexp-string txt)))
@@ -482,7 +482,324 @@
                                (let* ((txt (gethash "text" (first (gethash "content" (gethash "result" r-gens)))))
                                       (sexp (read-pure-sexp-string txt)))
                                  (and (getf sexp :ok) (= (getf sexp :count) 1)
-                                      (string= (getf (first (getf sexp :generations)) :id) "gen-001"))))))
+                                      (string= (getf (first (getf sexp :generations)) :id) "gen-001")))))
+
+                      ;; 4m. Channel Publish Leases + Fencing (Tier 2 pkg/calendar)
+                      (let* ((pkg2-payload "herbarium-calendar-pkg-v0.1.1-fenced-payload")
+                             (pkg2-sha (sha256-string-hex pkg2-payload))
+                             (pkg2-blob (format nil "~A/calendar-v0.1.1.tar.zst" tmp))
+                             (cal-lease-id nil))
+                        (%write-file pkg2-blob pkg2-payload)
+                        (%http-req "PUT" (format nil "~A/v1/blobs/~A.tar.zst" base pkg2-sha)
+                                   :token admin-tok :upload-file pkg2-blob)
+
+                        ;; Claiming an already-published package ID fails fast with 409
+                        (multiple-value-bind (st-dup b-dup)
+                            (%http-req "POST" (format nil "~A/v1/leases/acquire" base)
+                                       :token admin-tok
+                                       :body-string (render-pure-sexp
+                                                     '(:resource "pkg/calendar" :holder "agent-a"
+                                                       :scope "test dup" :claim-id "calendar-0.1.0")))
+                          (let ((r (read-pure-sexp-string b-dup)))
+                            (check "POST /v1/leases/acquire rejects already-published :claim-id with 409"
+                                   (and (= st-dup 409)
+                                        (eq (getf (getf r :error) :code) :id-already-published)))))
+
+                        ;; Acquire valid lease reserving calendar-0.1.1
+                        (multiple-value-bind (st-acq b-acq)
+                            (%http-req "POST" (format nil "~A/v1/leases/acquire" base)
+                                       :token admin-tok
+                                       :body-string (render-pure-sexp
+                                                     '(:resource "pkg/calendar" :holder "agent-a"
+                                                       :scope "Publish Calendar 0.1.1"
+                                                       :ttl-seconds 300 :claim-id "calendar-0.1.1")))
+                          (let ((r (read-pure-sexp-string b-acq)))
+                            (setf cal-lease-id (getf (getf r :lease) :lease-id))
+                            (check "POST /v1/leases/acquire grants TTL lease on pkg/calendar"
+                                   (and (= st-acq 200) (getf r :ok) (stringp cal-lease-id)
+                                        (string= (getf (getf r :lease) :claim-id) "calendar-0.1.1")))))
+
+                        ;; Second agent trying to acquire same resource gets 409 naming holder
+                        (multiple-value-bind (st-conf b-conf)
+                            (%http-req "POST" (format nil "~A/v1/leases/acquire" base)
+                                       :token admin-tok
+                                       :body-string (render-pure-sexp
+                                                     '(:resource "pkg/calendar" :holder "agent-b"
+                                                       :scope "competing publish")))
+                          (let ((r (read-pure-sexp-string b-conf)))
+                            (check "Competing POST /v1/leases/acquire returns 409 naming holder"
+                                   (and (= st-conf 409)
+                                        (eq (getf (getf r :error) :code) :lease-conflict)
+                                        (search "agent-a" (getf (getf r :error) :message))))))
+
+                        ;; Unleased publish to pkg/calendar is fenced with 409
+                        (multiple-value-bind (st-fenced b-fenced)
+                            (%http-req "POST" (format nil "~A/v1/packages/publish" base)
+                                       :token admin-tok
+                                       :body-string (render-pure-sexp
+                                                     (list :channel "pkg/calendar" :slot :pkg :arch :any
+                                                           :id "calendar-0.1.1" :sha256 pkg2-sha)))
+                          (let ((r (read-pure-sexp-string b-fenced)))
+                            (check "Active lease fences unleased POST /v1/packages/publish (409)"
+                                   (and (= st-fenced 409)
+                                        (eq (getf (getf r :error) :code) :lease-required)))))
+
+                        ;; Mismatched version ID under matching lease is rejected with 409
+                        (multiple-value-bind (st-mm)
+                            (%http-req "POST" (format nil "~A/v1/packages/publish" base)
+                                       :token admin-tok
+                                       :body-string (render-pure-sexp
+                                                     (list :channel "pkg/calendar" :slot :pkg :arch :any
+                                                           :id "calendar-0.1.2" :sha256 pkg2-sha
+                                                           :lease-id cal-lease-id)))
+                          (check "Lease :claim-id mismatch rejected on publish (409)" (= st-mm 409)))
+
+                        ;; Matching :lease-id + :release-lease t publishes & releases atomically
+                        (multiple-value-bind (st-ok b-ok)
+                            (%http-req "POST" (format nil "~A/v1/packages/publish" base)
+                                       :token admin-tok
+                                       :body-string (render-pure-sexp
+                                                     (list :channel "pkg/calendar" :slot :pkg :arch :any
+                                                           :id "calendar-0.1.1" :sha256 pkg2-sha
+                                                           :description "Calendar 0.1.1 fenced"
+                                                           :lease-id cal-lease-id :release-lease t)))
+                          (let ((r (read-pure-sexp-string b-ok)))
+                            (check "Fenced POST /v1/packages/publish succeeds with matching :lease-id"
+                                   (and (= st-ok 200) (getf r :ok) (getf r :signed-p)))))
+                        (multiple-value-bind (st-ls b-ls)
+                            (%http-req "GET" (format nil "~A/v1/leases" base))
+                          (let ((r (read-pure-sexp-string b-ls)))
+                            (check ":release-lease t cleared the channel lease atomically"
+                                   (and (= st-ls 200) (= (getf r :count) 0))))))
+
+                      ;; 4n. Tier 1 Release Train Accumulator (stage -> claim -> ready -> GC protect -> cancel/requeue -> publish -> complete)
+                      (let* ((gen3-payload "herbarium-gen-003-accumulated-desktop-bundle")
+                             (gen3-sha (sha256-string-hex gen3-payload))
+                             (gen3-blob (format nil "~A/gen-003.tar.zst" tmp))
+                             (rel2-lease nil)
+                             (rel3-lease nil))
+                        (%write-file gen3-blob gen3-payload)
+                        (%http-req "PUT" (format nil "~A/v1/blobs/~A.tar.zst" base gen3-sha)
+                                   :token desk-tok :upload-file gen3-blob)
+
+                        ;; Scoped desktop token can stage desktop changes, rejected on host/train
+                        (multiple-value-bind (st-h)
+                            (%http-req "POST" (format nil "~A/v1/train/stage" base)
+                                       :token desk-tok
+                                       :body-string (render-pure-sexp
+                                                     '(:slot :host :repo "lilac-os"
+                                                       :commit "aaaa1111" :summary "host change")))
+                          (check "POST /v1/train/stage enforces <slot>/train channel ACL (403)" (= st-h 403)))
+
+                        ;; Stage two desktop commits (+ idempotent re-stage of commit 1)
+                        (multiple-value-bind (st-s1 b-s1)
+                            (%http-req "POST" (format nil "~A/v1/train/stage" base)
+                                       :token desk-tok
+                                       :body-string (render-pure-sexp
+                                                     '(:slot :desktop :repo "generix"
+                                                       :commit "7bf6146" :summary "worker sync receiver fix"
+                                                       :agent "epoch-impl2")))
+                          (let ((r (read-pure-sexp-string b-s1)))
+                            (check "POST /v1/train/stage accumulates first change and previews gen-002"
+                                   (and (= st-s1 200) (= (getf r :staged-count) 1)
+                                        (string= (getf r :next-id) "gen-002")))))
+                        (multiple-value-bind (st-s1b b-s1b)
+                            (%http-req "POST" (format nil "~A/v1/train/stage" base)
+                                       :token desk-tok
+                                       :body-string (render-pure-sexp
+                                                     '(:slot :desktop :repo "generix"
+                                                       :commit "7bf6146" :summary "worker sync receiver fix (updated)"
+                                                       :agent "epoch-impl2")))
+                          (let ((r (read-pure-sexp-string b-s1b)))
+                            (check "Re-staging same (repo, commit) is idempotent"
+                                   (and (= st-s1b 200) (getf r :already-present-p)
+                                        (= (getf r :staged-count) 1)))))
+                        (%http-req "POST" (format nil "~A/v1/train/stage" base)
+                                   :token desk-tok
+                                   :body-string (render-pure-sexp
+                                                 '(:slot :desktop :repo "generix-handbook"
+                                                   :commit "0b6dfe3" :summary "sync Epoch chapter")))
+
+                        ;; Claim batch -> mints authoritative gen-002 and opens fresh batch
+                        (multiple-value-bind (st-c2 b-c2)
+                            (%http-req "POST" (format nil "~A/v1/train/claim" base)
+                                       :token desk-tok
+                                       :body-string (render-pure-sexp
+                                                     '(:slot :desktop :holder "release-bot-1" :ttl-seconds 600)))
+                          (let* ((r (read-pure-sexp-string b-c2))
+                                 (rel (getf r :release)))
+                            (setf rel2-lease (getf rel :lease-id))
+                            (check "POST /v1/train/claim mints gen-002 with 2 frozen changes"
+                                   (and (= st-c2 200) (string= (getf rel :release-id) "gen-002")
+                                        (eq (getf rel :status) :building)
+                                        (= (getf rel :change-count) 2)
+                                        (stringp rel2-lease)))))
+
+                        ;; Competing claim fails with 409 :release-active
+                        (multiple-value-bind (st-cdup b-cdup)
+                            (%http-req "POST" (format nil "~A/v1/train/claim" base)
+                                       :token desk-tok
+                                       :body-string (render-pure-sexp
+                                                     '(:slot :desktop :holder "release-bot-2")))
+                          (let ((r (read-pure-sexp-string b-cdup)))
+                            (check "Competing POST /v1/train/claim fails fast with 409 :release-active"
+                                   (and (= st-cdup 409)
+                                        (eq (getf (getf r :error) :code) :release-active)
+                                        (search "release-bot-1" (getf (getf r :error) :message))))))
+
+                        ;; New merge arrives while gen-002 is building -> lands in fresh open batch!
+                        (multiple-value-bind (st-s3 b-s3)
+                            (%http-req "POST" (format nil "~A/v1/train/stage" base)
+                                       :token desk-tok
+                                       :body-string (render-pure-sexp
+                                                     '(:slot :desktop :repo "generix"
+                                                       :commit "9999aaaa" :summary "late fix during build")))
+                          (let ((r (read-pure-sexp-string b-s3)))
+                            (check "New merges stage cleanly into fresh open batch while gen-002 builds"
+                                   (and (= st-s3 200) (= (getf r :staged-count) 1)
+                                        (string= (getf r :active-release-id) "gen-002")))))
+
+                        ;; Active train release fences unleased POST /v1/publish on desktop/x86_64
+                        (multiple-value-bind (st-pf b-pf)
+                            (%http-req "POST" (format nil "~A/v1/publish" base)
+                                       :token desk-tok
+                                       :body-string (render-pure-sexp
+                                                     (list :channel "desktop/x86_64" :slot :desktop :arch :x86_64
+                                                           :id "gen-002" :sha256 gen3-sha)))
+                          (let ((r (read-pure-sexp-string b-pf)))
+                            (check "Active train release fences unleased desktop publish (409)"
+                                   (and (= st-pf 409)
+                                        (eq (getf (getf r :error) :code) :release-lease-required)))))
+
+                        ;; Mark gen-002 ready with gen3-sha artifact -> GC MUST retain gen3-sha!
+                        (multiple-value-bind (st-rdy b-rdy)
+                            (%http-req "POST" (format nil "~A/v1/train/ready" base)
+                                       :token desk-tok
+                                       :body-string (render-pure-sexp
+                                                     (list :slot :desktop :lease-id rel2-lease
+                                                           :artifacts (list (list :channel "desktop/x86_64"
+                                                                                  :arch :x86_64 :sha256 gen3-sha))
+                                                           :notes "VM rehearsal passed")))
+                          (let ((r (read-pure-sexp-string b-rdy)))
+                            (check "POST /v1/train/ready transitions gen-002 to :awaiting-approval"
+                                   (and (= st-rdy 200)
+                                        (eq (getf (getf r :release) :status) :awaiting-approval)))))
+                        (multiple-value-bind (st-gc2 b-gc2)
+                            (%http-req "POST" (format nil "~A/v1/gc" base)
+                                       :token admin-tok
+                                       :body-string (render-pure-sexp '(:grace-seconds 0 :dry-run nil)))
+                          (let ((r (read-pure-sexp-string b-gc2)))
+                            (check "POST /v1/gc protects blobs referenced by :awaiting-approval release artifacts"
+                                   (and (= st-gc2 200) (= (getf r :deleted-count) 0)
+                                        (store-blob-exists-p store gen3-sha)))))
+
+                        ;; Supersede gen-002 via cancel (:requeue t) -> all 3 changes combine in open batch!
+                        (multiple-value-bind (st-can b-can)
+                            (%http-req "POST" (format nil "~A/v1/train/cancel" base)
+                                       :token desk-tok
+                                       :body-string (render-pure-sexp
+                                                     (list :slot :desktop :lease-id rel2-lease
+                                                           :requeue t :reason "roll in late fix")))
+                          (let ((r (read-pure-sexp-string b-can)))
+                            (check "POST /v1/train/cancel requeues gen-002 changes with late fix (3 total)"
+                                   (and (= st-can 200) (getf r :requeued-p)
+                                        (= (getf r :open-batch-count) 3)))))
+
+                        ;; Claim again -> monotonically mints gen-003 (never reuses gen-002!) with all 3 changes
+                        (multiple-value-bind (st-c3 b-c3)
+                            (%http-req "POST" (format nil "~A/v1/train/claim" base)
+                                       :token desk-tok
+                                       :body-string (render-pure-sexp
+                                                     '(:slot :desktop :holder "release-bot-1")))
+                          (let* ((r (read-pure-sexp-string b-c3))
+                                 (rel (getf r :release)))
+                            (setf rel3-lease (getf rel :lease-id))
+                            (check "Next claim monotonically mints gen-003 with all 3 combined changes"
+                                   (and (= st-c3 200) (string= (getf rel :release-id) "gen-003")
+                                        (= (getf rel :change-count) 3)))))
+
+                        ;; Publish gen-003 with matching train :lease-id succeeds, then complete frees slot
+                        (multiple-value-bind (st-pub3 b-pub3)
+                            (%http-req "POST" (format nil "~A/v1/publish" base)
+                                       :token desk-tok
+                                       :body-string (render-pure-sexp
+                                                     (list :channel "desktop/x86_64" :slot :desktop :arch :x86_64
+                                                           :id "gen-003" :sha256 gen3-sha
+                                                           :description "Accumulated desktop gen-003"
+                                                           :lease-id rel3-lease)))
+                          (let ((r (read-pure-sexp-string b-pub3)))
+                            (check "POST /v1/publish succeeds with matching train release :lease-id"
+                                   (and (= st-pub3 200) (getf r :ok) (getf r :signed-p)))))
+                        (multiple-value-bind (st-cmp b-cmp)
+                            (%http-req "POST" (format nil "~A/v1/train/complete" base)
+                                       :token desk-tok
+                                       :body-string (render-pure-sexp
+                                                     (list :slot :desktop :lease-id rel3-lease
+                                                           :notes "Published gen-003")))
+                          (let ((r (read-pure-sexp-string b-cmp)))
+                            (check "POST /v1/train/complete finalizes gen-003 and clears active release"
+                                   (and (= st-cmp 200)
+                                        (string= (getf r :completed-release-id) "gen-003")))))
+
+                        ;; 4o. Remote HTTP MCP mode round-trip for packages + leases + train + 409 error propagation
+                        (let* ((tok-file (format nil "~A/admin.token" tmp))
+                               (remote-mcp (list :url base :token-file tok-file)))
+                          (%write-file tok-file admin-tok)
+                          (let* ((r-pkgs (json-parse-string
+                                          (mcp-handle-json-line
+                                           remote-mcp
+                                           "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"herbarium_list_packages\",\"arguments\":{\"channel\":\"pkg/calendar\"}}}")))
+                                 (r-stage (json-parse-string
+                                           (mcp-handle-json-line
+                                            remote-mcp
+                                            "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"herbarium_train_stage\",\"arguments\":{\"slot\":\"desktop\",\"repo\":\"generix\",\"commit\":\"deadbeef\",\"summary\":\"mcp staged commit\",\"agent\":\"mcp-agent\"}}}")))
+                                 (r-status (json-parse-string
+                                            (mcp-handle-json-line
+                                             remote-mcp
+                                             "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"herbarium_train_status\",\"arguments\":{\"slot\":\"desktop\"}}}")))
+                                 (r-l1 (json-parse-string
+                                        (mcp-handle-json-line
+                                         remote-mcp
+                                         "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"name\":\"herbarium_lease_acquire\",\"arguments\":{\"resource\":\"pkg/epoch\",\"holder\":\"mcp-a\",\"claim_id\":\"epoch-0.1.0\"}}}")))
+                                 (r-l2 (json-parse-string
+                                        (mcp-handle-json-line
+                                         remote-mcp
+                                         "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"tools/call\",\"params\":{\"name\":\"herbarium_lease_acquire\",\"arguments\":{\"resource\":\"pkg/epoch\",\"holder\":\"mcp-b\"}}}"))))
+                            (let ((pkgs-sexp (read-pure-sexp-string
+                                              (gethash "text" (first (gethash "content" (gethash "result" r-pkgs))))))
+                                  (stage-sexp (read-pure-sexp-string
+                                               (gethash "text" (first (gethash "content" (gethash "result" r-stage))))))
+                                  (status-sexp (read-pure-sexp-string
+                                                (gethash "text" (first (gethash "content" (gethash "result" r-status))))))
+                                  (l1-sexp (read-pure-sexp-string
+                                            (gethash "text" (first (gethash "content" (gethash "result" r-l1))))))
+                                  (l2-err-text (gethash "text" (first (gethash "content" (gethash "result" r-l2))))))
+                              (check "Remote MCP herbarium_list_packages returns 2 calendar versions"
+                                     (and (getf pkgs-sexp :ok) (= (getf pkgs-sexp :count) 2)))
+                              (check "Remote MCP herbarium_train_stage + status previews gen-004 with 1 staged change"
+                                     (and (getf stage-sexp :ok) (string= (getf stage-sexp :next-id) "gen-004")
+                                          (= (getf (getf (first (getf status-sexp :trains)) :open-batch) :change-count) 1)))
+                              (check "Remote MCP herbarium_lease_acquire surfaces real 409 holder conflict text"
+                                     (and (getf l1-sexp :ok)
+                                          (eq (gethash "isError" (gethash "result" r-l2)) t)
+                                          (search "mcp-a" l2-err-text)))))
+
+                        ;; 4p. Deterministic expiry: expired :building release auto-requeues changes
+                        (let* ((clm (store-train-claim store :slot :desktop :holder "crashed-builder" :ttl-seconds 60))
+                               (exp-time (1+ (getf (getf clm :release) :expires-at))))
+                          (store-train-stage store :slot :desktop :repo "generix" :commit "cafe1234"
+                                                   :summary "staged while crashed builder held lease")
+                          (sb-thread:with-mutex ((herbarium::%store-lock store))
+                            (herbarium::%prune-coordination-unlocked
+                             store (herbarium::%store-load-coordination-unlocked store) exp-time))
+                          (let* ((st (store-train-status store :slot :desktop))
+                                 (tr (first (getf st :trains)))
+                                 (ob (getf tr :open-batch))
+                                 (commits (mapcar (lambda (c) (getf c :commit)) (getf ob :changes))))
+                            (check "Expired :building release auto-rolls changes back to front of :open-batch"
+                                   (and (null (getf tr :active-release))
+                                        (equal commits '("deadbeef" "cafe1234"))
+                                        (eq (getf (first (getf tr :history)) :outcome) :expired))))))))
                  (stop-herbarium-server server))))
         (ignore-errors
           (sb-ext:run-program "/usr/bin/rm" (list "-rf" tmp) :wait t)))))

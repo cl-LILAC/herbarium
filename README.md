@@ -19,9 +19,20 @@ It stores content-addressed `.tar.zst` generation bundles alongside a pure-data,
 | `GET /index.sexp.sig` | `:read` (or `:public-read t`) | OpenSSH Ed25519 signature over `index.sexp` |
 | `GET` / `HEAD /blobs/<sha256>.tar.zst` | `:read` (or `:public-read t`) | Streaming bundle download (`ETag` + immutable cache header) |
 | `PUT /v1/blobs/<sha256>.tar.zst` | `:publish` | Streaming upload to disk; verifies SHA-256 before atomic commit |
-| `POST /v1/publish` | `:publish` + channel ACL | Registers generation entry, updates `index.sexp`, re-signs `.sig` |
+| `POST /v1/publish` | `:publish` + channel ACL | Registers generation entry (supports `:lease-id` fencing), updates `index.sexp`, re-signs `.sig` |
+| `POST /v1/packages/publish` | `:publish` + `pkg/*` ACL | Registers Tier 2 live package entry (supports `:lease-id` fencing) in `packages-index.sexp` |
 | `POST /v1/promote` | `:promote` + target channel ACL | Promotes an entry across channels without re-uploading |
-| `POST /v1/gc` | `:gc` | Mark-and-sweep unreferenced blobs + optional channel retention |
+| `POST /v1/gc` | `:gc` | Mark-and-sweep unreferenced blobs + optional channel retention (protects active train artifacts) |
+| `GET /v1/leases` | `:read` (or `:public-read t`) | Lists active channel/resource publish leases |
+| `POST /v1/leases/acquire` | `:publish` + resource ACL | Acquires a TTL lease (with optional `:claim-id` pre-check against published IDs) |
+| `POST /v1/leases/renew` | `:publish` | Renews an active channel lease or `:building` train lease |
+| `POST /v1/leases/release` | `:publish` (`:admin` for `:force t`) | Releases a held channel lease |
+| `GET /v1/train` | `:read` (or `:public-read t`) | Inspects Tier 1 release accumulator batches, next server-minted ID, and active releases |
+| `POST /v1/train/stage` | `:publish` + `<slot>/train` ACL | Stages a merged repo commit + summary into the open batch (idempotent) |
+| `POST /v1/train/claim` | `:publish` + `<slot>/train` ACL | Claims open batch, mints next monotonic ID (`gen-NNN`/`host-NNN`), opens fresh batch |
+| `POST /v1/train/ready` | `:publish` + `<slot>/train` ACL | Marks active release `:awaiting-approval` and registers artifacts protected from GC |
+| `POST /v1/train/complete` | `:publish` + `<slot>/train` ACL | Finalizes active release into history after publish |
+| `POST /v1/train/cancel` | `:publish` (`:admin` for `:force t`) | Cancels/supersedes active release and optionally requeues changes into open batch |
 
 ## Saved desktop generations
 
