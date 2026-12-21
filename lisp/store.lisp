@@ -27,6 +27,36 @@
 (defgeneric store-list-package-channels (store))
 (defgeneric store-stats (store))
 (defgeneric store-staging-dir (store))
+(defgeneric store-list-leases (store &key resource))
+(defgeneric store-acquire-lease (store &key resource holder scope ttl-seconds claim-id))
+(defgeneric store-renew-lease (store &key lease-id ttl-seconds))
+(defgeneric store-release-lease (store &key lease-id resource force))
+(defgeneric store-train-status (store &key slot))
+(defgeneric store-train-stage (store &key slot repo commit summary agent handbook-commit requires-host-p retires-apps))
+(defgeneric store-train-claim (store &key slot holder ttl-seconds pins allow-empty id-prefix))
+(defgeneric store-train-ready (store &key slot lease-id pins artifacts notes))
+(defgeneric store-train-complete (store &key slot lease-id notes))
+(defgeneric store-train-cancel (store &key slot lease-id requeue force reason))
+(defgeneric %store-enforce-publish-lease-unlocked (store &key channel slot id lease-id))
+(defgeneric %store-post-publish-lease-unlocked (store &key channel lease-id release-lease-p))
+(defgeneric %store-train-referenced-blobs-unlocked (store))
+(defgeneric %store-coordination-summary-unlocked (store))
+
+(defmethod %store-enforce-publish-lease-unlocked ((store herbarium-store)
+                                                  &key channel slot id lease-id)
+  (declare (ignore channel slot id lease-id))
+  nil)
+
+(defmethod %store-post-publish-lease-unlocked ((store herbarium-store)
+                                               &key channel lease-id release-lease-p)
+  (declare (ignore channel lease-id release-lease-p))
+  nil)
+
+(defmethod %store-train-referenced-blobs-unlocked ((store herbarium-store))
+  nil)
+
+(defmethod %store-coordination-summary-unlocked ((store herbarium-store))
+  (list :active-leases 0 :staged-changes 0 :active-releases 0))
 
 (defmethod store-staging-dir ((store herbarium-store))
   "/tmp")
@@ -193,7 +223,8 @@
 
 (defmethod store-publish-entry ((store fs-herbarium-store)
                                 &key channel slot arch id sha256 (description "")
-                                     abi-requires git (set-latest t))
+                                     abi-requires git (set-latest t)
+                                     lease-id (release-lease nil))
   (unless (valid-channel-p channel)
     (%herr 400 :invalid-channel "Invalid channel ~S" channel))
   (unless (%valid-slot-p slot)
@@ -205,6 +236,7 @@
   (unless (valid-sha256-p sha256)
     (%herr 400 :invalid-sha256 "Invalid sha256 ~S" sha256))
   (sb-thread:with-mutex ((%store-lock store))
+    (%store-enforce-publish-lease-unlocked store :channel channel :slot slot :id id :lease-id lease-id)
     (unless (store-blob-exists-p store sha256)
       (%herr 409 :blob-missing "Blob blobs/~A.tar.zst must be uploaded before publishing" sha256))
     (let* ((size (or (store-blob-size store sha256) 0))
@@ -224,6 +256,8 @@
                                         :entry entry :set-latest set-latest
                                         :updated-at now))
            (signed-p (%store-commit-index-unlocked store updated)))
+      (%store-post-publish-lease-unlocked store :channel channel :lease-id lease-id
+                                                :release-lease-p release-lease)
       (list :ok t
             :registry (store-registry-name store)
             :channel channel
@@ -237,7 +271,8 @@
 
 (defmethod store-publish-package-entry ((store fs-herbarium-store)
                                         &key channel (slot :pkg) (arch :any) id sha256
-                                             (description "") abi-requires git (set-latest t))
+                                             (description "") abi-requires git (set-latest t)
+                                             lease-id (release-lease nil))
   (unless (and (valid-channel-p channel)
                (>= (length channel) 5)
                (string= channel "pkg/" :end1 4))
@@ -251,6 +286,7 @@
   (unless (valid-sha256-p sha256)
     (%herr 400 :invalid-sha256 "Invalid sha256 ~S" sha256))
   (sb-thread:with-mutex ((%store-lock store))
+    (%store-enforce-publish-lease-unlocked store :channel channel :slot :pkg :id id :lease-id lease-id)
     (unless (store-blob-exists-p store sha256)
       (%herr 409 :blob-missing "Blob blobs/~A.tar.zst must be uploaded before publishing" sha256))
     (let* ((size (or (store-blob-size store sha256) 0))
@@ -271,6 +307,8 @@
                                         :updated-at now
                                         :allowed-arches *package-allowed-arches*))
            (signed-p (%store-commit-packages-index-unlocked store updated)))
+      (%store-post-publish-lease-unlocked store :channel channel :lease-id lease-id
+                                                :release-lease-p release-lease)
       (list :ok t
             :registry (store-registry-name store)
             :channel channel
@@ -371,6 +409,9 @@
                 (let ((rel (getf e :blob)))
                   (when (and (stringp rel) (> (length rel) 6))
                     (setf (gethash (subseq rel 6) referenced) t)))))))
+        ;; Retain blobs referenced by active building/awaiting-approval release train artifacts.
+        (dolist (fname (%store-train-referenced-blobs-unlocked store))
+          (setf (gethash fname referenced) t))
         (when (%dir-p blobs-dir)
           (let ((dir (sb-posix:opendir blobs-dir)))
             (unwind-protect
@@ -470,14 +511,18 @@
                               (incf blob-count)
                               (incf blob-bytes (or (%file-size full) 0)))))
             (sb-posix:closedir dir))))
-      (list :ok t
-            :service "herbarium"
-            :version *herbarium-version*
-            :registry (store-registry-name store)
-            :has-index has-index
-            :has-signature has-sig
-            :has-packages-index has-pkg-index
-            :channels (if index (length (getf index :channels)) 0)
-            :package-channels (if pkg-index (length (getf pkg-index :channels)) 0)
-            :blobs blob-count
-            :blob-bytes blob-bytes))))
+      (let ((coord (%store-coordination-summary-unlocked store)))
+        (list :ok t
+              :service "herbarium"
+              :version *herbarium-version*
+              :registry (store-registry-name store)
+              :has-index has-index
+              :has-signature has-sig
+              :has-packages-index has-pkg-index
+              :channels (if index (length (getf index :channels)) 0)
+              :package-channels (if pkg-index (length (getf pkg-index :channels)) 0)
+              :blobs blob-count
+              :blob-bytes blob-bytes
+              :active-leases (getf coord :active-leases)
+              :staged-changes (getf coord :staged-changes)
+              :active-releases (getf coord :active-releases))))))

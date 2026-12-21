@@ -59,6 +59,17 @@
    #:store-list-channels
    #:store-list-package-channels
    #:store-stats
+   ;; Coordination: channel leases & release train accumulator
+   #:store-list-leases
+   #:store-acquire-lease
+   #:store-renew-lease
+   #:store-release-lease
+   #:store-train-status
+   #:store-train-stage
+   #:store-train-claim
+   #:store-train-ready
+   #:store-train-complete
+   #:store-train-cancel
    #:fs-herbarium-store
    #:store-root-dir
    #:store-signing-key-path

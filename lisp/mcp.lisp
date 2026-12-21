@@ -230,11 +230,47 @@ booleans -> T / :FALSE, null -> :NULL)."
              (setf extra (append extra (list "-H" "Content-Type: application/x-sexp"
                                              "--data-binary" (format nil "@~A" body-file)))))
            (multiple-value-bind (rc out err)
-               (%run-program "curl" (append extra (list "-fsSL" "--" url)) :check nil)
+               (%run-program "curl"
+                             (append extra (list "-sSL" "-w" "\\n__HTTP_STATUS__%{http_code}" "--" url))
+                             :check nil)
              (unless (zerop rc)
                (%herr 502 :remote-error "Remote Herbarium request failed (~A): ~A" url (%trim err)))
-             out))
+             (let* ((marker (search "__HTTP_STATUS__" out :from-end t))
+                    (status (if marker
+                                (ignore-errors
+                                  (parse-integer (%trim (subseq out (+ marker 15)))))
+                                0))
+                    (resp-body (if marker
+                                   (subseq out 0 (max 0 (1- marker)))
+                                   out)))
+               (when (or (null status) (< status 200) (>= status 300))
+                 (let* ((parsed (ignore-errors (read-pure-sexp-string resp-body)))
+                        (err-info (and (listp parsed) (getf parsed :error)))
+                        (err-code (or (and (listp err-info) (getf err-info :code)) :remote-error))
+                        (err-msg (or (and (listp err-info) (getf err-info :message))
+                                     (%trim resp-body))))
+                   (%herr (or status 502) err-code "~A" err-msg)))
+               resp-body)))
       (%remove-tree tmp-dir))))
+
+(defun %mcp-json-obj->plist (obj)
+  "Convert a JSON hash-table (from json-parse-string) into a keyword plist for pure-data S-exp payloads."
+  (when (hash-table-p obj)
+    (let ((plist nil))
+      (maphash (lambda (k v)
+                 (let ((kw (intern (string-upcase (substitute #\- #\_ k)) :keyword))
+                       (val (cond
+                              ((eq v :false) nil)
+                              ((eq v :null) nil)
+                              ((hash-table-p v) (%mcp-json-obj->plist v))
+                              ((listp v)
+                               (mapcar (lambda (el)
+                                         (if (hash-table-p el) (%mcp-json-obj->plist el) el))
+                                       v))
+                              (t v))))
+                   (setf plist (append plist (list kw val)))))
+               obj)
+      plist)))
 
 ;;; --- MCP Tool Schema & Dispatch ---
 
@@ -279,6 +315,129 @@ booleans -> T / :FALSE, null -> :NULL)."
                                                 "keep_per_channel" (list :obj "type" "integer")
                                                 "grace_seconds" (list :obj "type" "integer" "default" 300)
                                                 "dry_run" (list :obj "type" "boolean" "default" t))
+                             "additionalProperties" :false))
+   (list :obj
+         "name" "herbarium_list_packages"
+         "description" "List published Tier 2 live packages in packages-index.sexp, optionally filtered by channel (e.g. pkg/epoch)."
+         "inputSchema" (list :obj
+                             "type" "object"
+                             "properties" (list :obj
+                                                "channel" (list :obj "type" "string" "description" "Optional package channel filter (e.g. pkg/epoch)"))
+                             "additionalProperties" :false))
+   (list :obj
+         "name" "herbarium_lease_list"
+         "description" "List active channel/resource publish leases in Herbarium."
+         "inputSchema" (list :obj
+                             "type" "object"
+                             "properties" (list :obj
+                                                "resource" (list :obj "type" "string" "description" "Optional channel/resource filter (e.g. pkg/epoch)"))
+                             "additionalProperties" :false))
+   (list :obj
+         "name" "herbarium_lease_acquire"
+         "description" "Acquire a TTL publish lease on a channel/resource (e.g. pkg/epoch). Optionally pre-validates claim_id against published versions and fences publishes."
+         "inputSchema" (list :obj
+                             "type" "object"
+                             "required" (list "resource" "holder")
+                             "properties" (list :obj
+                                                "resource" (list :obj "type" "string" "description" "Channel or resource to lock (e.g. pkg/epoch, desktop/x86_64)")
+                                                "holder" (list :obj "type" "string" "description" "Agent or operator identifier")
+                                                "scope" (list :obj "type" "string" "description" "Short reason for holding the lease")
+                                                "ttl_seconds" (list :obj "type" "integer" "default" 900)
+                                                "claim_id" (list :obj "type" "string" "description" "Optional version/id to reserve (fails 409 if already published)"))
+                             "additionalProperties" :false))
+   (list :obj
+         "name" "herbarium_lease_renew"
+         "description" "Renew an active channel lease or :building release train lease by lease_id."
+         "inputSchema" (list :obj
+                             "type" "object"
+                             "required" (list "lease_id")
+                             "properties" (list :obj
+                                                "lease_id" (list :obj "type" "string")
+                                                "ttl_seconds" (list :obj "type" "integer"))
+                             "additionalProperties" :false))
+   (list :obj
+         "name" "herbarium_lease_release"
+         "description" "Release an active channel lease by lease_id (or by resource with admin force: true)."
+         "inputSchema" (list :obj
+                             "type" "object"
+                             "properties" (list :obj
+                                                "lease_id" (list :obj "type" "string")
+                                                "resource" (list :obj "type" "string")
+                                                "force" (list :obj "type" "boolean" "default" :false))
+                             "additionalProperties" :false))
+   (list :obj
+         "name" "herbarium_train_status"
+         "description" "Inspect the Tier 1 release train accumulator: open staged changes, next authoritative generation ID, active building/awaiting-approval release, and recent history."
+         "inputSchema" (list :obj
+                             "type" "object"
+                             "properties" (list :obj
+                                                "slot" (list :obj "type" "string" "description" "Optional slot filter (desktop, host)"))
+                             "additionalProperties" :false))
+   (list :obj
+         "name" "herbarium_train_stage"
+         "description" "Stage a merged repo commit into the open Tier 1 release accumulator batch instead of immediately spawning a competing lilac-release build."
+         "inputSchema" (list :obj
+                             "type" "object"
+                             "required" (list "repo" "commit" "summary")
+                             "properties" (list :obj
+                                                "slot" (list :obj "type" "string" "default" "desktop")
+                                                "repo" (list :obj "type" "string" "description" "Repository slug (e.g. generix, lilac-os, generix-handbook)")
+                                                "commit" (list :obj "type" "string" "description" "Merged git commit SHA")
+                                                "summary" (list :obj "type" "string" "description" "Concise changelog line")
+                                                "agent" (list :obj "type" "string" "description" "Agent or operator staging the change")
+                                                "handbook_commit" (list :obj "type" "string" "description" "Optional paired generix-handbook commit SHA")
+                                                "requires_host_p" (list :obj "type" "boolean" "default" :false)
+                                                "retires_apps" (list :obj "type" "array" "items" (list :obj "type" "string")))
+                             "additionalProperties" :false))
+   (list :obj
+         "name" "herbarium_train_claim"
+         "description" "Atomically claim the open Tier 1 batch, mint the authoritative next generation ID (e.g. gen-017), acquire the builder fencing lease, and open a fresh batch for incoming merges."
+         "inputSchema" (list :obj
+                             "type" "object"
+                             "required" (list "holder")
+                             "properties" (list :obj
+                                                "slot" (list :obj "type" "string" "default" "desktop")
+                                                "holder" (list :obj "type" "string" "description" "Release builder agent or operator identifier")
+                                                "ttl_seconds" (list :obj "type" "integer" "default" 1800)
+                                                "pins" (list :obj "type" "object" "description" "Optional map of pinned repo SHAs")
+                                                "allow_empty" (list :obj "type" "boolean" "default" :false)
+                                                "id_prefix" (list :obj "type" "string" "description" "Optional ID prefix override (default gen/host)"))
+                             "additionalProperties" :false))
+   (list :obj
+         "name" "herbarium_train_ready"
+         "description" "Transition a claimed release from :building to :awaiting-approval with built artifact SHA-256s (protected from GC) and verification notes."
+         "inputSchema" (list :obj
+                             "type" "object"
+                             "required" (list "lease_id")
+                             "properties" (list :obj
+                                                "slot" (list :obj "type" "string" "default" "desktop")
+                                                "lease_id" (list :obj "type" "string")
+                                                "pins" (list :obj "type" "object")
+                                                "artifacts" (list :obj "type" "array" "items" (list :obj "type" "object"))
+                                                "notes" (list :obj "type" "string"))
+                             "additionalProperties" :false))
+   (list :obj
+         "name" "herbarium_train_complete"
+         "description" "Mark the active release as :published after publishing to Herbarium, freeing the train slot for the next batch."
+         "inputSchema" (list :obj
+                             "type" "object"
+                             "required" (list "lease_id")
+                             "properties" (list :obj
+                                                "slot" (list :obj "type" "string" "default" "desktop")
+                                                "lease_id" (list :obj "type" "string")
+                                                "notes" (list :obj "type" "string"))
+                             "additionalProperties" :false))
+   (list :obj
+         "name" "herbarium_train_cancel"
+         "description" "Cancel or supersede an active release, optionally requeuing its staged changes back into the open batch (default requeue: true)."
+         "inputSchema" (list :obj
+                             "type" "object"
+                             "properties" (list :obj
+                                                "slot" (list :obj "type" "string" "default" "desktop")
+                                                "lease_id" (list :obj "type" "string")
+                                                "requeue" (list :obj "type" "boolean" "default" t)
+                                                "force" (list :obj "type" "boolean" "default" :false)
+                                                "reason" (list :obj "type" "string"))
                              "additionalProperties" :false))))
 
 (defun %mcp-arg (args key &optional default)
@@ -384,6 +543,234 @@ Returns pure-data S-exp result."
                                                (when keep (list :keep-per-channel keep)))
                                        :pretty nil)
                                 :ca-cert ca-cert :token-file token-file)))))
+
+      ((string= name "herbarium_list_packages")
+       (let* ((idx-text (if store
+                            (store-read-packages-index store)
+                            (handler-case
+                                (%mcp-remote-curl (format nil "~A/v1/packages/index.sexp" base-url)
+                                                  :ca-cert ca-cert :token-file token-file)
+                              (herbarium-error (e)
+                                (if (= (herbarium-error-status e) 404) nil (error e))))))
+              (index (if idx-text
+                         (validate-registry-index (read-pure-sexp-string idx-text)
+                                                  :allowed-arches *package-allowed-arches*)
+                         nil))
+              (f-ch (%mcp-arg args "channel"))
+              (rows nil))
+         (when index
+           (dolist (ch (getf index :channels))
+             (when (or (null f-ch) (string= f-ch (getf ch :name)))
+               (dolist (e (getf ch :entries))
+                 (push (list :channel (getf ch :name)
+                             :slot (getf ch :slot)
+                             :arch (getf ch :arch)
+                             :id (getf e :id)
+                             :latest-p (and (getf ch :latest) (string= (getf ch :latest) (getf e :id)))
+                             :size-bytes (getf e :size-bytes)
+                             :sha256 (getf e :sha256)
+                             :description (getf e :description)
+                             :git (getf e :git))
+                       rows)))))
+         (list :ok t :count (length rows) :packages (nreverse rows))))
+
+      ((string= name "herbarium_lease_list")
+       (let ((res-filter (%mcp-arg args "resource")))
+         (if store
+             (store-list-leases store :resource res-filter)
+             (let* ((all (read-pure-sexp-string
+                          (%mcp-remote-curl (format nil "~A/v1/leases" base-url)
+                                            :ca-cert ca-cert :token-file token-file)))
+                    (leases (if res-filter
+                                (remove-if-not (lambda (l) (string= res-filter (getf l :resource)))
+                                               (getf all :leases))
+                                (getf all :leases))))
+               (list :ok t :registry (getf all :registry) :now (getf all :now)
+                     :count (length leases) :leases leases)))))
+
+      ((string= name "herbarium_lease_acquire")
+       (let ((resource (%mcp-arg args "resource"))
+             (holder (%mcp-arg args "holder"))
+             (scope (%mcp-arg args "scope" ""))
+             (ttl (%mcp-arg args "ttl_seconds"))
+             (claim-id (%mcp-arg args "claim_id")))
+         (unless (and (stringp resource) (stringp holder))
+           (%herr 400 :invalid-args "herbarium_lease_acquire requires resource and holder"))
+         (if store
+             (store-acquire-lease store :resource resource :holder holder :scope scope
+                                        :ttl-seconds ttl :claim-id claim-id)
+             (read-pure-sexp-string
+              (%mcp-remote-curl
+               (format nil "~A/v1/leases/acquire" base-url)
+               :method "POST"
+               :body (render-pure-sexp
+                      (append (list :resource resource :holder holder :scope scope)
+                              (when ttl (list :ttl-seconds ttl))
+                              (when claim-id (list :claim-id claim-id)))
+                      :pretty nil)
+               :ca-cert ca-cert :token-file token-file)))))
+
+      ((string= name "herbarium_lease_renew")
+       (let ((lease-id (%mcp-arg args "lease_id"))
+             (ttl (%mcp-arg args "ttl_seconds")))
+         (unless (stringp lease-id)
+           (%herr 400 :invalid-args "herbarium_lease_renew requires lease_id"))
+         (if store
+             (store-renew-lease store :lease-id lease-id :ttl-seconds ttl)
+             (read-pure-sexp-string
+              (%mcp-remote-curl
+               (format nil "~A/v1/leases/renew" base-url)
+               :method "POST"
+               :body (render-pure-sexp
+                      (append (list :lease-id lease-id)
+                              (when ttl (list :ttl-seconds ttl)))
+                      :pretty nil)
+               :ca-cert ca-cert :token-file token-file)))))
+
+      ((string= name "herbarium_lease_release")
+       (let ((lease-id (%mcp-arg args "lease_id"))
+             (resource (%mcp-arg args "resource"))
+             (force (%mcp-bool-arg args "force" nil)))
+         (if store
+             (store-release-lease store :lease-id lease-id :resource resource :force force)
+             (read-pure-sexp-string
+              (%mcp-remote-curl
+               (format nil "~A/v1/leases/release" base-url)
+               :method "POST"
+               :body (render-pure-sexp
+                      (append (when lease-id (list :lease-id lease-id))
+                              (when resource (list :resource resource))
+                              (when force (list :force t)))
+                      :pretty nil)
+               :ca-cert ca-cert :token-file token-file)))))
+
+      ((string= name "herbarium_train_status")
+       (let ((slot (when (%mcp-arg args "slot") (%normalize-slot (%mcp-arg args "slot")))))
+         (if store
+             (store-train-status store :slot slot)
+             (let* ((all (read-pure-sexp-string
+                          (%mcp-remote-curl (format nil "~A/v1/train" base-url)
+                                            :ca-cert ca-cert :token-file token-file)))
+                    (trains (if slot
+                                (remove-if-not (lambda (tr) (eq slot (getf tr :slot)))
+                                               (getf all :trains))
+                                (getf all :trains))))
+               (list :ok t :registry (getf all :registry) :now (getf all :now) :trains trains)))))
+
+      ((string= name "herbarium_train_stage")
+       (let ((slot (%normalize-slot (%mcp-arg args "slot" "desktop")))
+             (repo (%mcp-arg args "repo"))
+             (commit (%mcp-arg args "commit"))
+             (summary (%mcp-arg args "summary"))
+             (agent (%mcp-arg args "agent" ""))
+             (handbook-commit (%mcp-arg args "handbook_commit"))
+             (requires-host-p (%mcp-bool-arg args "requires_host_p" nil))
+             (retires-apps (%mcp-arg args "retires_apps")))
+         (unless (and (stringp repo) (stringp commit) (stringp summary))
+           (%herr 400 :invalid-args "herbarium_train_stage requires repo, commit, and summary"))
+         (if store
+             (store-train-stage store
+                                :slot slot :repo repo :commit commit :summary summary
+                                :agent agent :handbook-commit handbook-commit
+                                :requires-host-p requires-host-p :retires-apps retires-apps)
+             (read-pure-sexp-string
+              (%mcp-remote-curl
+               (format nil "~A/v1/train/stage" base-url)
+               :method "POST"
+               :body (render-pure-sexp
+                      (append (list :slot slot :repo repo :commit commit :summary summary :agent agent)
+                              (when handbook-commit (list :handbook-commit handbook-commit))
+                              (when requires-host-p (list :requires-host-p t))
+                              (when retires-apps (list :retires-apps retires-apps)))
+                      :pretty nil)
+               :ca-cert ca-cert :token-file token-file)))))
+
+      ((string= name "herbarium_train_claim")
+       (let ((slot (%normalize-slot (%mcp-arg args "slot" "desktop")))
+             (holder (%mcp-arg args "holder"))
+             (ttl (%mcp-arg args "ttl_seconds"))
+             (pins (%mcp-json-obj->plist (%mcp-arg args "pins")))
+             (allow-empty (%mcp-bool-arg args "allow_empty" nil))
+             (id-prefix (%mcp-arg args "id_prefix")))
+         (unless (stringp holder)
+           (%herr 400 :invalid-args "herbarium_train_claim requires holder"))
+         (if store
+             (store-train-claim store
+                                :slot slot :holder holder :ttl-seconds ttl :pins pins
+                                :allow-empty allow-empty :id-prefix id-prefix)
+             (read-pure-sexp-string
+              (%mcp-remote-curl
+               (format nil "~A/v1/train/claim" base-url)
+               :method "POST"
+               :body (render-pure-sexp
+                      (append (list :slot slot :holder holder)
+                              (when ttl (list :ttl-seconds ttl))
+                              (when pins (list :pins pins))
+                              (when allow-empty (list :allow-empty t))
+                              (when id-prefix (list :id-prefix id-prefix)))
+                      :pretty nil)
+               :ca-cert ca-cert :token-file token-file)))))
+
+      ((string= name "herbarium_train_ready")
+       (let* ((slot (%normalize-slot (%mcp-arg args "slot" "desktop")))
+              (lease-id (%mcp-arg args "lease_id"))
+              (pins (%mcp-json-obj->plist (%mcp-arg args "pins")))
+              (raw-arts (%mcp-arg args "artifacts"))
+              (artifacts (when (listp raw-arts)
+                           (mapcar (lambda (a)
+                                     (if (hash-table-p a) (%mcp-json-obj->plist a) a))
+                                   raw-arts)))
+              (notes (%mcp-arg args "notes" "")))
+         (unless (stringp lease-id)
+           (%herr 400 :invalid-args "herbarium_train_ready requires lease_id"))
+         (if store
+             (store-train-ready store :slot slot :lease-id lease-id :pins pins
+                                      :artifacts artifacts :notes notes)
+             (read-pure-sexp-string
+              (%mcp-remote-curl
+               (format nil "~A/v1/train/ready" base-url)
+               :method "POST"
+               :body (render-pure-sexp
+                      (append (list :slot slot :lease-id lease-id :notes notes)
+                              (when pins (list :pins pins))
+                              (when artifacts (list :artifacts artifacts)))
+                      :pretty nil)
+               :ca-cert ca-cert :token-file token-file)))))
+
+      ((string= name "herbarium_train_complete")
+       (let ((slot (%normalize-slot (%mcp-arg args "slot" "desktop")))
+             (lease-id (%mcp-arg args "lease_id"))
+             (notes (%mcp-arg args "notes" "")))
+         (unless (stringp lease-id)
+           (%herr 400 :invalid-args "herbarium_train_complete requires lease_id"))
+         (if store
+             (store-train-complete store :slot slot :lease-id lease-id :notes notes)
+             (read-pure-sexp-string
+              (%mcp-remote-curl
+               (format nil "~A/v1/train/complete" base-url)
+               :method "POST"
+               :body (render-pure-sexp (list :slot slot :lease-id lease-id :notes notes) :pretty nil)
+               :ca-cert ca-cert :token-file token-file)))))
+
+      ((string= name "herbarium_train_cancel")
+       (let ((slot (%normalize-slot (%mcp-arg args "slot" "desktop")))
+             (lease-id (%mcp-arg args "lease_id"))
+             (requeue (%mcp-bool-arg args "requeue" t))
+             (force (%mcp-bool-arg args "force" nil))
+             (reason (%mcp-arg args "reason" "")))
+         (if store
+             (store-train-cancel store :slot slot :lease-id lease-id
+                                       :requeue requeue :force force :reason reason)
+             (read-pure-sexp-string
+              (%mcp-remote-curl
+               (format nil "~A/v1/train/cancel" base-url)
+               :method "POST"
+               :body (render-pure-sexp
+                      (append (list :slot slot :requeue requeue :reason reason)
+                              (when lease-id (list :lease-id lease-id))
+                              (when force (list :force t)))
+                      :pretty nil)
+               :ca-cert ca-cert :token-file token-file)))))
 
       (t (%herr 404 :unknown-tool "Unknown MCP tool: ~A" name)))))
 
