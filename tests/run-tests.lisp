@@ -197,6 +197,18 @@
       (unwind-protect
            (progn
              (ensure-directories-exist (sb-ext:parse-native-namestring (format nil "~A/" tmp)))
+             (let* ((stats-root (format nil "~A/stats" tmp))
+                    (store (make-fs-herbarium-store :root-dir stats-root))
+                    (blobs (format nil "~A/blobs" stats-root)))
+               (%write-file (format nil "~A/empty" blobs) "")
+               (%write-file (format nil "~A/content" blobs) "abc")
+               (sb-posix:mkdir (format nil "~A/subdir" blobs) #o700)
+               (sb-posix:symlink "missing" (format nil "~A/broken" blobs))
+               (let ((stats (store-stats store)))
+                 (check "store stats count empty files and bytes, skipping directories and broken links"
+                        (and (getf stats :ok)
+                             (= 2 (getf stats :blobs))
+                             (= 3 (getf stats :blob-bytes))))))
              (sb-ext:run-program "/usr/bin/ssh-keygen"
                                  (list "-q" "-t" "ed25519" "-N" "" "-C" "herbarium@test" "-f" key-path)
                                  :wait t)
