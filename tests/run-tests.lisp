@@ -799,7 +799,45 @@
                             (check "Expired :building release auto-rolls changes back to front of :open-batch"
                                    (and (null (getf tr :active-release))
                                         (equal commits '("deadbeef" "cafe1234"))
-                                        (eq (getf (first (getf tr :history)) :outcome) :expired))))))))
+                                        (eq (getf (first (getf tr :history)) :outcome) :expired)))))
+
+                        ;; 4q. Independent :headless-host release train & channel publish (no desktop pairing)
+                        (let* ((all-st (store-train-status store))
+                               (slots (mapcar (lambda (tr) (getf tr :slot)) (getf all-st :trains))))
+                          (check "Default store-train-status includes :headless-host alongside :desktop and :host"
+                                 (and (member :desktop slots :test #'eq)
+                                      (member :host slots :test #'eq)
+                                      (member :headless-host slots :test #'eq))))
+                        (let* ((st-h (store-train-stage store :slot :headless-host :repo "lilac-os"
+                                                              :commit "5792eb6" :summary "headless m2"))
+                               (clm-h (store-train-claim store :slot :headless-host :holder "headless-builder"))
+                               (rel-h (getf clm-h :release))
+                               (lid-h (getf rel-h :lease-id)))
+                          (check "Headless-host train claims independent headless-host-001"
+                                 (and (string= (getf st-h :next-id) "headless-host-001")
+                                      (string= (getf rel-h :release-id) "headless-host-001")
+                                      (stringp lid-h)))
+                          (multiple-value-bind (st-pub b-pub)
+                              (%http-req "POST" (format nil "~A/v1/publish" base)
+                                         :token admin-tok
+                                         :body-string (render-pure-sexp
+                                                       (list :channel "headless-host/x86_64"
+                                                             :slot :headless-host
+                                                             :arch :x86_64
+                                                             :id "headless-host-001"
+                                                             :sha256 gen3-sha
+                                                             :description "Standalone headless host v2"
+                                                             :abi-requires (list :glibc-min "2.40")
+                                                             :lease-id lid-h
+                                                             :set-latest t)))
+                            (declare (ignore b-pub))
+                            (check "POST /v1/publish accepts standalone headless-host/x86_64 with train lease"
+                                   (= st-pub 200)))
+                          (let ((cmp-h (store-train-complete store :slot :headless-host :lease-id lid-h)))
+                            (check "Headless-host train completes cleanly and advances next-id to headless-host-002"
+                                   (and (string= (getf cmp-h :completed-release-id) "headless-host-001")
+                                        (string= (getf (first (getf (store-train-status store :slot :headless-host) :trains)) :next-id)
+                                                 "headless-host-002"))))))))
                  (stop-herbarium-server server))))
         (ignore-errors
           (sb-ext:run-program "/usr/bin/rm" (list "-rf" tmp) :wait t)))))

@@ -462,7 +462,7 @@ Returns (values updated-state changed-p)."
              (state (%prune-coordination-unlocked store (%store-load-coordination-unlocked store) now))
              (slots (if norm-slot
                         (list norm-slot)
-                        (let ((seen (list :desktop :host)))
+                        (let ((seen (list :desktop :host :headless-host)))
                           (dolist (tr (getf state :trains))
                             (pushnew (getf tr :slot) seen :test #'eq))
                           (nreverse (reverse seen)))))
