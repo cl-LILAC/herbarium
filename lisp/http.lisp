@@ -465,38 +465,48 @@
            (ignore-errors (close stream))))
     (ignore-errors (sb-bsd-sockets:socket-close client))))
 
+(defun %accept-clients (server sock)
+  (loop while (server-running-p server) do
+    (let ((client (handler-case
+                      (sb-bsd-sockets:socket-accept sock)
+                    (sb-bsd-sockets:interrupted-error () nil)
+                    (sb-bsd-sockets:socket-error () nil)
+                    (error () nil))))
+      (if client
+          (progn
+            (setf (sb-bsd-sockets:non-blocking-mode client) nil)
+            (sb-thread:make-thread
+             (lambda () (%handle-client-socket server client))
+             :name "herbarium-http-worker"))
+          (sleep 0.01)))))
+
 (defun start-herbarium-server (server)
   "Bind the TCP listening socket and launch the background accept loop."
   (when (server-running-p server)
     (return-from start-herbarium-server server))
-  (let ((sock (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp)))
-    (setf (sb-bsd-sockets:sockopt-reuse-address sock) t)
-    (sb-bsd-sockets:socket-bind sock (%parse-ipv4 (server-host server)) (server-port server))
-    (sb-bsd-sockets:socket-listen sock 64)
-    (setf (sb-bsd-sockets:non-blocking-mode sock) t)
-    (multiple-value-bind (addr bound-port) (sb-bsd-sockets:socket-name sock)
-      (declare (ignore addr))
-      (setf (server-port server) bound-port))
-    (setf (%server-socket server) sock
-          (server-running-p server) t)
-    (setf (%server-accept-thread server)
-          (sb-thread:make-thread
-           (lambda ()
-             (loop while (server-running-p server) do
-               (let ((client (handler-case
-                                 (sb-bsd-sockets:socket-accept sock)
-                               (sb-bsd-sockets:interrupted-error () nil)
-                               (sb-bsd-sockets:socket-error () nil)
-                               (error () nil))))
-                 (if client
-                     (progn
-                       (setf (sb-bsd-sockets:non-blocking-mode client) nil)
-                       (sb-thread:make-thread
-                        (lambda () (%handle-client-socket server client))
-                        :name "herbarium-http-worker"))
-                     (sleep 0.01)))))
-           :name "herbarium-accept"))
-    server))
+  (let* ((address (%parse-ipv4 (server-host server)))
+         (port (server-port server))
+         (sock (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp))
+         (started nil))
+    (unwind-protect
+         (progn
+           (setf (sb-bsd-sockets:sockopt-reuse-address sock) t)
+           (sb-bsd-sockets:socket-bind sock address port)
+           (sb-bsd-sockets:socket-listen sock 64)
+           (setf (sb-bsd-sockets:non-blocking-mode sock) t
+                 (server-port server) (nth-value 1 (sb-bsd-sockets:socket-name sock))
+                 (%server-socket server) sock
+                 (server-running-p server) t
+                 (%server-accept-thread server)
+                 (sb-thread:make-thread (lambda () (%accept-clients server sock))
+                                        :name "herbarium-accept")
+                 started t)
+           server)
+      (unless started
+        (setf (server-running-p server) nil
+              (%server-socket server) nil
+              (server-port server) port)
+        (sb-bsd-sockets:socket-close sock)))))
 
 (defun stop-herbarium-server (server)
   "Stop the accept loop and close the listening socket."

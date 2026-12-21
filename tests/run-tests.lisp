@@ -215,6 +215,16 @@
                            (sha1 (sha256-string-hex payload1))
                            (payload2 "herbarium-orphan-blob-for-gc-sweep")
                            (sha2 (sha256-string-hex payload2)))
+                      ;; Failed starts should release the listener immediately, even without GC.
+                      (let ((other (make-herbarium-server :port (server-port server)
+                                                          :store store :auth auth :log-stream nil)))
+                        (flet ((fd-count () (length (directory "/proc/self/fd/*" :resolve-symlinks nil))))
+                          (let ((before (fd-count)))
+                            (dotimes (i 8)
+                              (handler-case (start-herbarium-server other)
+                                (sb-bsd-sockets:address-in-use-error () nil)))
+                            (check "Repeated bind conflicts leave no sockets or running server"
+                                   (and (not (server-running-p other)) (= before (fd-count)))))))
                       (%write-file blob1 payload1)
                       (%write-file blob2 payload2)
 
