@@ -36,23 +36,10 @@ It stores content-addressed `.tar.zst` generation bundles alongside a pure-data,
 
 ## Saved desktop generations
 
-LILAC's Save World can publish a child to an explicit channel such as
-`local/lab`. Use a publish token scoped to that channel. The registry signs the
-index as usual. The signature authenticates the registry's assertion about the
-bytes. It gives a local build no extra release or review status.
+LILAC's Save World can publish a child generation to an explicit channel (such as `local/lab`) using a publish token scoped to that channel. The registry signs the index as usual—the signature attests only to the bytes served by the registry and grants a local build no additional release or review status.
 
-The v1 entry keeps its own SHA-256 digest and an optional `:world` property
-on the `"generix"` row in `:git`. The row records the parent ID and digest.
-When available it also records the OS snapshot name, its 32-character
-uppercase hexadecimal restore ID and the SBCL version. Older entries without
-ancestry remain valid. The registry rejects self-parenting, malformed or
-duplicate ancestry, and attempts to change the bytes or ancestry of an
-existing world ID in a channel. Choose a fresh ID for a new build.
-
-The bundle can include edited source, an ordered Lisp journal, assets and
-compiler paths. Review the complete archive before publishing. Keep credentials
-and personal data outside the editable tree. A parent reference is historical
-metadata. Keep any parent needed for rollback installed or retained separately.
+- **Ancestry & immutability:** Each v1 entry stores its SHA-256 digest and an optional `:world` property on the `"generix"` row in `:git`, recording the parent ID and digest (plus OS snapshot name, 32-character uppercase hex restore ID, and SBCL version when available). Entries without ancestry remain valid. Herbarium rejects self-parenting, malformed or duplicate ancestry, and any attempt to mutate the bytes or ancestry of an existing world ID in a channel; choose a fresh ID for each new build.
+- **Review & retention:** Bundles may include edited source, an ordered Lisp journal, assets, and compiler paths. Review the full archive before publishing and keep credentials or personal data outside the editable tree. Parent references are historical metadata only—keep any parent required for rollback installed or retained separately.
 
 ## Quickstart
 ```sh
@@ -63,5 +50,5 @@ make build
 ./build/herbariumd serve --config /srv/herbarium/herbarium.sexp
 
 # Native stdio JSON-RPC 2.0 MCP server (local store or remote HTTPS):
-./build/herbariumd mcp --url https://herb.watson.lan --ca-cert ~/.config/lilac/watson-lan-caddy-ca.crt
+./build/herbariumd mcp --url https://herbarium.example.internal --ca-cert ~/.config/lilac/registry-ca.crt
 ```
